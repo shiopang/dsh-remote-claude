@@ -41,6 +41,7 @@ import {
   buildClaudeCliArgs,
   buildTunnelMcpUrl,
   buildUserTurnLine,
+  formatInterjection,
   hashSystemPrompt,
   RemoteClaudeProcess,
   specKey,
@@ -113,14 +114,20 @@ function extractLatestUserPrompt(messages: ReadonlyArray<RequestMessage>): strin
   return collected.join("\n\n");
 }
 
-/** Format contiguous trailing `ToolResultMessage`s as plain text for recovery after process exit or DSH restart. */
+/**
+ * Format the tool results recorded since the last assistant message as plain text, for recovery after
+ * process exit or DSH restart. DSH may place user-role messages after them, so those are skipped.
+ */
 function formatTrailingToolResults(messages: ReadonlyArray<RequestMessage>): string {
   const collected: Array<string> = [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!m) continue;
-    if (m.role !== "tool") {
+    if (m.role === "assistant") {
       break;
+    }
+    if (m.role !== "tool") {
+      continue;
     }
     const text = blocksToText(m.content) || "(empty tool output)";
     const status = m.isError ? " (error)" : "";
@@ -134,11 +141,19 @@ function formatTrailingToolResults(messages: ReadonlyArray<RequestMessage>): str
  * When `messages` contains prior assistant/tool exchanges (e.g. `purpose: "compaction"`, switching
  * models mid-session, or recovering after a mid-relay process exit / DSH restart), earlier turns
  * and trailing tool results are preserved instead of sending an empty user turn.
+ *
+ * `recoverToolResults` is for a newly spawned `--resume` process: its transcript stops at the tool call,
+ * so results DSH already recorded are sent together with the newer user message.
  */
-function buildTurnPrompt(messages: ReadonlyArray<RequestMessage>, includeHistory: boolean): string {
+function buildTurnPrompt(
+  messages: ReadonlyArray<RequestMessage>,
+  includeHistory: boolean,
+  recoverToolResults = false,
+): string {
   const latestUser = extractLatestUserPrompt(messages);
-  const trailingTools = latestUser ? "" : formatTrailingToolResults(messages);
-  const latest = latestUser || trailingTools;
+  const trailingTools =
+    latestUser && (includeHistory || !recoverToolResults) ? "" : formatTrailingToolResults(messages);
+  const latest = [trailingTools, latestUser].filter(Boolean).join("\n\n");
 
   if (!includeHistory) {
     return latest;
@@ -158,10 +173,12 @@ function buildTurnPrompt(messages: ReadonlyArray<RequestMessage>, includeHistory
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (!m) continue;
-      if (m.role !== "tool") {
+      if (m.role === "assistant") {
         break;
       }
-      tailStart = i;
+      if (m.role === "tool") {
+        tailStart = i;
+      }
     }
   }
 
@@ -206,7 +223,11 @@ function buildTurnPrompt(messages: ReadonlyArray<RequestMessage>, includeHistory
     .join("\n\n");
 }
 
-/** Extract contiguous trailing `ToolResultMessage`s from `messages` indexed by `toolCallId`. */
+/**
+ * Index the tool results recorded since the last assistant message by `toolCallId`. DSH appends
+ * steering, agent messages, and runtime reminders as user-role messages AFTER the results of a step,
+ * so the results are not necessarily the last messages. Call ids are unique per relay.
+ */
 function extractTrailingToolResults(
   messages: ReadonlyArray<RequestMessage>,
 ): Map<string, ToolResultMessage> {
@@ -216,9 +237,7 @@ function extractTrailingToolResults(
     if (!m) continue;
     if (m.role === "tool") {
       out.set(String(m.toolCallId), m);
-    } else {
-      // Stop on ANY non-tool message (`user` or `assistant`) so a new user prompt after an
-      // aborted tool step can never match stale tool results from an earlier turn.
+    } else if (m.role === "assistant") {
       break;
     }
   }
@@ -718,12 +737,19 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     }
   }
 
+  /** True while DSH is still executing this session's turn (a tool may be waiting for approval). */
+  private isTurnRunning(sessionId: string): boolean {
+    const agent = getOptionalService(this.ctx, "agents")?.get(asSessionId(sessionId));
+    return agent !== undefined && agent.status !== "idle";
+  }
+
   /** Reap idle (and abandoned parked-relay) processes and prune dead session metadata. */
   reapIdle(now = Date.now()): void {
     const parkedMaxIdle = Math.max(this.config.processIdleMs, this.config.idleTimeoutMs);
     for (const [sid, proc] of this.processes) {
       if (proc.relays.size > 0) {
-        if (now - proc.lastUsed >= parkedMaxIdle) {
+        // A long command or an unanswered approval is not abandonment: only reap once DSH's turn is over.
+        if (now - proc.lastUsed >= parkedMaxIdle && !this.isTurnRunning(sid)) {
           this.processes.delete(sid);
           proc.kill();
         }
@@ -883,14 +909,22 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     const key = specKey(spec);
     let proc = this.processes.get(procKey);
     let spawnedFreshProcess = false;
+    let spawnedResumedProcess = false;
 
     const lastIsTool = options.messages.at(-1)?.role === "tool";
-    // Only resume a parked MCP relay when DSH is actually returning trailing tool results.
-    // If the user aborted during tool execution and then sent a new user prompt, reject the stale
-    // relays and kill the wedged process so the new prompt is never swallowed.
+    // Resume a parked MCP relay when DSH is returning its tool results, even if user-role messages
+    // (steering, agent messages, runtime reminders) follow them. Without any matching result the turn
+    // was abandoned: reject the stale relays and kill the wedged process so the prompt is not swallowed.
     let resumingRelay = false;
     if (proc?.alive && proc.relays.size > 0) {
-      if (lastIsTool) {
+      proc.disarmParked?.();
+      const parked = [...proc.relays.values()];
+      const results = extractTrailingToolResults(options.messages);
+      const matched = lastIsTool || parked.some((c) => results.has(c.id));
+      // An interjection needs a call whose HTTP response is still open to carry it.
+      const deliverable =
+        parked.some((c) => !c.cancelled) || !extractLatestUserPrompt(options.messages);
+      if (matched && deliverable) {
         resumingRelay = true;
       } else {
         this.processes.delete(procKey);
@@ -924,7 +958,9 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           mcpUrl = buildTunnelMcpUrl(remotePort, dshSessionId);
         }
 
+        const interjectionId = randomUUID();
         const cliArgs = buildClaudeCliArgs({
+          interjectionId,
           model: spec.model,
           effort: spec.effort,
           permissionMode: spec.mode,
@@ -948,6 +984,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           oauthToken: this.box.oauthToken || undefined,
           mcpKey: issuedToken,
           forward,
+          interjectionId,
           spawnFn: this.spawnFn,
           onCleanup: () => {
             if (allocatedPort !== undefined) {
@@ -967,6 +1004,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         });
         spawned.resuming = resuming;
         spawnedFreshProcess = !resuming;
+        spawnedResumedProcess = resuming;
         proc = spawned;
         this.processes.set(procKey, proc);
 
@@ -1006,14 +1044,19 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         const parked = [...activeProc.relays.values()];
         activeProc.relays.clear();
         const resultsByCallId = extractTrailingToolResults(options.messages);
+        const interjection = extractLatestUserPrompt(options.messages);
+        const carrier = interjection ? parked.findLast((c) => !c.cancelled) : undefined;
 
         for (const call of parked) {
           const msg = resultsByCallId.get(call.id);
-          const text = msg ? blocksToText(msg.content) : "(no tool output returned by DSH)";
+          let text = msg ? blocksToText(msg.content) : "(no tool output returned by DSH)";
+          if (call === carrier) {
+            text += formatInterjection(activeProc.interjectionId, interjection);
+          }
           call.resolve({ text, isError: Boolean(msg?.isError) });
         }
       } else {
-        const prompt = buildTurnPrompt(options.messages, spawnedFreshProcess);
+        const prompt = buildTurnPrompt(options.messages, spawnedFreshProcess, spawnedResumedProcess);
         activeProc.writeLine(buildUserTurnLine(prompt));
         if (!isPersistent) {
           activeProc.endStdin();
@@ -1290,6 +1333,8 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       activeProc.lastUsed = Date.now();
       if (outcome !== "relayed") {
         activeProc.busy = false;
+      } else {
+        this.armParkedAbort(activeProc, procKey, options.signal);
       }
       if (!isPersistent && outcome !== "relayed") {
         this.processes.delete(procKey);
@@ -1301,6 +1346,37 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         }
       }
     }
+  }
+
+  /**
+   * While DSH executes relayed tools no `stream()` call is active, so watch the turn signal here: a
+   * cancelled turn never returns results for a process that would otherwise stay parked. The signal is
+   * the turn's own and is aborted only by cancellation. The next turn continues with `--resume`.
+   */
+  private armParkedAbort(
+    proc: RemoteClaudeProcess,
+    procKey: string,
+    signal: AbortSignal | undefined,
+  ): void {
+    if (!signal) {
+      return;
+    }
+    const onParkedAbort = () => {
+      proc.disarmParked = undefined;
+      if (this.processes.get(procKey) === proc) {
+        this.processes.delete(procKey);
+      }
+      proc.kill();
+    };
+    if (signal.aborted) {
+      onParkedAbort();
+      return;
+    }
+    signal.addEventListener("abort", onParkedAbort, { once: true });
+    proc.disarmParked = () => {
+      signal.removeEventListener("abort", onParkedAbort);
+      proc.disarmParked = undefined;
+    };
   }
 
   /** Drain remaining frames of an interrupted turn until `result`, returning `true` when cleanly aligned. */
@@ -1354,7 +1430,9 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
     boxes: Array.isArray(rawConfig?.boxes) ? rawConfig.boxes : [],
   };
 
-  let currentConfig = loadEffectiveConfig(baseConfig);
+  let currentConfig = loadEffectiveConfig(baseConfig, {}, (msg) =>
+    ctx.logger?.warn?.(`[dsh-remote-claude] ${msg}`),
+  );
 
   const tunnelPool = new TunnelPool();
   const mounts = new Map<

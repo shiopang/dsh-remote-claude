@@ -14,7 +14,7 @@ The plugin automatically chooses a route based on workspace ownership and target
 |---|---|---|---|
 | **Route A (Local Bridge)** | **Local workspace** + Remote Claude on host `Y` | Local DSH tools | Opens an `ssh -R` loopback reverse tunnel with remote built-in tools disabled; all file operations and shell commands flow through local DSH approvals, sandboxing, and diff cards |
 | **Route B (Same-Host Direct)** | **Remote workspace (host `X`)** + Claude on the same host `X` | Native tools on host `X` | Automatically maps the local mirror path (including subdirectories) to the real remote path with zero tunnel overhead |
-| **Route C (Cross-Host Bridge)** | **Remote workspace (host `X`)** + Claude on host `Y` (`Y ≠ X`) | Host `X` via remote workspace tools | Tunnels back to the local MCP bridge, hides all local file/shell/terminal tools, and exposes only `rw_*` tools executed on host `X`; **fails closed** if `rw_*` tools are unavailable |
+| **Route C (Cross-Host Bridge)** | **Remote workspace (host `X`)** + Claude on host `Y` (`Y ≠ X`) | Host `X` via remote workspace tools | Tunnels back to the local MCP bridge and exposes an allowlist: `rw_*` tools executed on host `X`, plus a few tools that touch no local files or commands (questions, todos, goals, web search and fetch). Everything else is hidden; **fails closed** if `rw_*` tools are unavailable |
 | **Route D (Remote Fallback)** | Local workspace with bridge disabled (`bridge: false` or `route: "direct"`) | Native tools on host `Y` (`$HOME`) | Conservative fallback without opening a reverse tunnel |
 
 ---
@@ -87,7 +87,7 @@ npm run build
 npm pack
 
 $pnpm = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.cjs"
-node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "file:<repo-path>/dsh-remote-claude-0.2.1.tgz"
+node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "file:<repo-path>/dsh-remote-claude-<version>.tgz"
 ```
 
 Ensure `"dsh-remote-claude"` is listed in `dsh.profile.bundles` in `~/.dsh/profiles/desktop/package.json` and **fully restart DSH Desktop**. To uninstall, run `node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" remove dsh-remote-claude` and remove the bundle/config entries.

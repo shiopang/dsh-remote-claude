@@ -9,7 +9,7 @@ import {
   LoopbackMcpBridge,
   planRefusesTool,
   REMOTE_READ_ONLY_TOOLS,
-  ROUTE_C_HIDDEN,
+  ROUTE_C_LOCAL_ALLOWED,
 } from "../src/mcp-bridge.js";
 import type { BridgeRoute } from "../src/route.js";
 import { RouteError } from "../src/route.js";
@@ -133,7 +133,11 @@ describe("LoopbackMcpBridge security, Route A/C filtering & plan gate", () => {
       assert.deepEqual(byName.get("write")?.annotations, { readOnlyHint: false });
       assert.deepEqual(byName.get("bash")?.annotations, { readOnlyHint: false });
       // Even deferLoading tools get alwaysLoad: true so --tools "" never hides them
-      assert.deepEqual(byName.get("write")?._meta, { "anthropic/alwaysLoad": true });
+      // Large results must stay inline: a file saved on the remote host is unreadable on bridged routes
+      assert.deepEqual(byName.get("write")?._meta, {
+        "anthropic/alwaysLoad": true,
+        "anthropic/maxResultSizeChars": 500_000,
+      });
     } finally {
       bridge.revokeToken(tok);
     }
@@ -148,6 +152,13 @@ describe("LoopbackMcpBridge security, Route A/C filtering & plan gate", () => {
       makeTool("pwsh"),
       makeTool("working_directory"),
       makeTool("terminal_read"),
+      makeTool("read_image"),
+      makeTool("subagent"),
+      makeTool("workflow"),
+      makeTool("plugin_manager"),
+      makeTool("present"),
+      makeTool("some_future_tool"),
+      makeTool("ask_user_question"),
       makeTool("rw_read_file"),
       makeTool("rw_write_file"),
       makeTool("rw_exec"),
@@ -165,10 +176,15 @@ describe("LoopbackMcpBridge security, Route A/C filtering & plan gate", () => {
       const tools = res.json.result.tools as Array<Record<string, unknown>>;
       const names = tools.map((t) => t.name as string);
 
-      // Zero local file/shell/terminal tools leak in Route C
-      for (const hidden of ROUTE_C_HIDDEN) {
-        assert.equal(names.includes(hidden), false, `Route C leaked hidden tool: ${hidden}`);
+      // Allowlist: anything that is neither rw_* nor explicitly reviewed stays hidden, unknown tools included
+      for (const name of names) {
+        assert.ok(
+          name.startsWith("rw_") || ROUTE_C_LOCAL_ALLOWED.has(name),
+          `Route C leaked local tool: ${name}`,
+        );
       }
+      assert.equal(names.length, 8);
+      assert.ok(names.includes("ask_user_question"));
       assert.ok(names.includes("rw_read_file"));
       assert.ok(names.includes("rw_exec"));
 

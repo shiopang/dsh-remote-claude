@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import {
   saveEffectiveConfig,
   saveStartedSessions,
   SETTINGS_API_PREFIX,
+  settingsFilePath,
 } from "../src/settings-store.js";
 
 const DEFAULT_CFG: PluginConfig = {
@@ -101,6 +102,57 @@ describe("Settings persistence, Cordis v4 webServer API & browser client bundle"
       assert.equal(reloaded.simplifyModels, false);
       assert.equal(reloaded.route, "bridge");
       assert.equal(reloaded.boxes[0]?.bridge, false);
+    } finally {
+      rmSync(dshHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps valid settings when one field or box is invalid, warns, and backs up the original", () => {
+    const dshHome = mkdtempSync(path.join(tmpdir(), "rc-invalid-"));
+    const opts = { env: { DSH_HOME: dshHome } };
+    const file = settingsFilePath(opts);
+    const base: PluginConfig = { ...DEFAULT_CFG, boxes: [] };
+    try {
+      const warnings: Array<string> = [];
+      const warn = (msg: string) => warnings.push(msg);
+
+      // Missing file is normal, not a warning
+      assert.deepEqual(loadEffectiveConfig(base, opts, warn), base);
+      assert.equal(warnings.length, 0);
+
+      mkdirSync(path.dirname(file), { recursive: true });
+      const partlyBad = JSON.stringify({
+        simplifyModels: false,
+        idleTimeoutMs: 1,
+        boxes: [
+          { name: "good", host: "user@remote-a", oauthToken: "kept-secret" },
+          { name: "bad", host: "-oProxyCommand=calc" },
+        ],
+      });
+      writeFileSync(file, partlyBad);
+      const loaded = loadEffectiveConfig(base, opts, warn);
+      assert.equal(loaded.simplifyModels, false);
+      assert.equal(loaded.idleTimeoutMs, base.idleTimeoutMs);
+      assert.deepEqual(loaded.boxes.map((b) => b.name), ["good"]);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!, /idleTimeoutMs.*boxes\[1\]/);
+      assert.equal(warnings[0]!.includes("kept-secret"), false);
+      assert.equal(readFileSync(`${file}.invalid.bak`, "utf8"), partlyBad);
+
+      // Truncated JSON: defaults, a warning, and a recoverable copy
+      writeFileSync(file, '{"boxes":[{"oauthToken":"kept-secret"');
+      assert.deepEqual(loadEffectiveConfig(base, opts, warn), base);
+      assert.equal(warnings.length, 2);
+      assert.equal(warnings[1]!.includes("kept-secret"), false);
+      assert.ok(existsSync(`${file}.invalid.bak`));
+
+      // Values the Config schema accepts must survive a save and reload
+      const legal = { ...DEFAULT_CFG, idleTimeoutMs: 5_000, processIdleMs: 10_800_000, maxProcesses: 20 };
+      assert.equal(applySettingsPatch(legal, { ...legal }).ok, true);
+      saveEffectiveConfig(legal, opts);
+      assert.deepEqual(loadEffectiveConfig(base, opts, warn), legal);
+      assert.equal(warnings.length, 2);
+      assert.equal(readdirSync(path.dirname(file)).some((f) => f.endsWith(".tmp")), false);
     } finally {
       rmSync(dshHome, { recursive: true, force: true });
     }

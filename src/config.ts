@@ -32,6 +32,12 @@ export interface PluginConfig {
   boxes: Array<RemoteBoxConfig>;
 }
 
+/** Numeric limits shared by the Config schema and the Settings API, so one never rejects the other's values. */
+export const MIN_IDLE_TIMEOUT_MS = 5_000;
+export const MIN_PROCESS_IDLE_MS = 10_000;
+/** Largest delay Node timers accept. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 const RemoteBoxSchema = z.object({
   name: z
     .string()
@@ -93,13 +99,13 @@ export const Config: z<PluginConfig> = z.object({
   idleTimeoutMs: z
     .number()
     .step(1)
-    .min(5_000)
+    .min(MIN_IDLE_TIMEOUT_MS)
     .default(1_800_000)
     .description("Kill an unresponsive turn after this many milliseconds without stream output"),
   processIdleMs: z
     .number()
     .step(1)
-    .min(10_000)
+    .min(MIN_PROCESS_IDLE_MS)
     .default(1_800_000)
     .description("Evict an idle remote Claude Code process after this many milliseconds"),
   maxProcesses: z

@@ -1,8 +1,15 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
-import { boxProviderId, isSshHost } from "./config.js";
+import {
+  boxProviderId,
+  isSshHost,
+  MAX_TIMER_MS,
+  MIN_IDLE_TIMEOUT_MS,
+  MIN_PROCESS_IDLE_MS,
+} from "./config.js";
 import type { PermissionModeSetting, PluginConfig, RemoteBoxConfig, RoutePreference } from "./config.js";
 import { getOptionalService } from "./dsh.js";
 import type { DshWebServer, PluginContext } from "./dsh.js";
@@ -24,6 +31,19 @@ export function settingsFilePath(opts: SettingsStoreOptions = {}): string {
 }
 
 const MAX_PERSISTED_STARTED_SESSIONS = 2_000;
+
+/** Replace `file` in one step so a crash mid-write can never leave truncated JSON behind. */
+function writeFileAtomic(file: string, data: string): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, data, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
 
 export function startedSessionsFilePath(opts: SettingsStoreOptions = {}): string {
   const env = opts.env ?? process.env;
@@ -53,13 +73,12 @@ export function saveStartedSessions(
 ): void {
   try {
     const file = startedSessionsFilePath(opts);
-    mkdirSync(path.dirname(file), { recursive: true });
     const list = [...keys];
     const trimmed =
       list.length > MAX_PERSISTED_STARTED_SESSIONS
         ? list.slice(list.length - MAX_PERSISTED_STARTED_SESSIONS)
         : list;
-    writeFileSync(file, JSON.stringify(trimmed), { encoding: "utf8", mode: 0o600 });
+    writeFileAtomic(file, JSON.stringify(trimmed));
   } catch {
     // Non-fatal: in-memory tracking still works for the live process.
   }
@@ -121,29 +140,89 @@ function sanitizeBox(raw: unknown, existingByName: Map<string, RemoteBoxConfig>)
   };
 }
 
-/** Merge persisted settings.json over cordis.patch.yml config defaults. */
+/**
+ * Merge persisted settings.json over cordis.patch.yml config defaults.
+ *
+ * Every field and every box is validated on its own, so one bad value never discards the rest. When
+ * anything is rejected the original file is kept as `settings.json.invalid.bak`, because the next save
+ * from the Settings page overwrites it.
+ */
 export function loadEffectiveConfig(
   baseConfig: PluginConfig,
   opts: SettingsStoreOptions = {},
+  warn: (msg: string) => void = () => {},
 ): PluginConfig {
   const file = settingsFilePath(opts);
+  const problems: Array<string> = [];
+  let config = baseConfig;
+
+  let text: string;
   try {
-    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!isObject(raw)) {
-      return baseConfig;
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      warn(`cannot read ${file}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const merged = applySettingsPatch(baseConfig, raw);
-    return merged.ok ? merged.config : baseConfig;
-  } catch {
     return baseConfig;
   }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text.replace(/^﻿/, ""));
+  } catch {
+    // Do not log the parser message: it can quote file content, which may include a token.
+  }
+
+  if (!isObject(raw)) {
+    problems.push("not a valid JSON object");
+  } else {
+    const { boxes, ...fields } = raw;
+    for (const [key, value] of Object.entries(fields)) {
+      const result = applySettingsPatch(config, { [key]: value });
+      if (result.ok) {
+        config = result.config;
+      } else {
+        problems.push(result.error);
+      }
+    }
+
+    if (boxes !== undefined && !Array.isArray(boxes)) {
+      problems.push("boxes must be an array");
+    } else if (Array.isArray(boxes)) {
+      const accepted: Array<unknown> = [];
+      boxes.forEach((box: unknown, idx) => {
+        const result = applySettingsPatch(config, { boxes: [...accepted, box] });
+        if (result.ok) {
+          accepted.push(box);
+        } else {
+          problems.push(`boxes[${idx}]: ${result.error}`);
+        }
+      });
+      const result = applySettingsPatch(config, { boxes: accepted });
+      if (result.ok) {
+        config = result.config;
+      }
+    }
+  }
+
+  if (problems.length > 0) {
+    let backupNote = "";
+    try {
+      const backup = `${file}.invalid.bak`;
+      copyFileSync(file, backup);
+      backupNote = `; original kept at ${backup}`;
+    } catch {
+      backupNote = "; could not back up the original";
+    }
+    warn(`ignored invalid settings in ${file}: ${problems.join("; ")}${backupNote}`);
+  }
+  return config;
 }
 
 /** Persist settings to `$DSH_HOME/remote-claude/settings.json`. */
 export function saveEffectiveConfig(config: PluginConfig, opts: SettingsStoreOptions = {}): void {
   const file = settingsFilePath(opts);
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(config, null, 2), { encoding: "utf8", mode: 0o600 });
+  writeFileAtomic(file, JSON.stringify(config, null, 2));
 }
 
 export type PatchResult =
@@ -201,24 +280,30 @@ export function applySettingsPatch(
 
   if (patch.maxProcesses !== undefined) {
     const n = Number(patch.maxProcesses);
-    if (!Number.isInteger(n) || n < 1 || n > 16) {
-      return { ok: false, error: "maxProcesses must be an integer between 1 and 16" };
+    if (!Number.isSafeInteger(n) || n < 1) {
+      return { ok: false, error: "maxProcesses must be a positive integer" };
     }
     next.maxProcesses = n;
   }
 
   if (patch.idleTimeoutMs !== undefined) {
     const n = Number(patch.idleTimeoutMs);
-    if (!Number.isInteger(n) || n < 10_000 || n > 7_200_000) {
-      return { ok: false, error: "idleTimeoutMs must be an integer between 10000 and 7200000" };
+    if (!Number.isInteger(n) || n < MIN_IDLE_TIMEOUT_MS || n > MAX_TIMER_MS) {
+      return {
+        ok: false,
+        error: `idleTimeoutMs must be an integer between ${MIN_IDLE_TIMEOUT_MS} and ${MAX_TIMER_MS}`,
+      };
     }
     next.idleTimeoutMs = n;
   }
 
   if (patch.processIdleMs !== undefined) {
     const n = Number(patch.processIdleMs);
-    if (!Number.isInteger(n) || n < 10_000 || n > 7_200_000) {
-      return { ok: false, error: "processIdleMs must be an integer between 10000 and 7200000" };
+    if (!Number.isInteger(n) || n < MIN_PROCESS_IDLE_MS || n > MAX_TIMER_MS) {
+      return {
+        ok: false,
+        error: `processIdleMs must be an integer between ${MIN_PROCESS_IDLE_MS} and ${MAX_TIMER_MS}`,
+      };
     }
     next.processIdleMs = n;
   }

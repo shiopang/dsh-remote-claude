@@ -10,34 +10,30 @@ import { KEY_HEADER, MCP_PATH } from "./tunnel.js";
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 const ALWAYS_LOAD_META = "anthropic/alwaysLoad";
+/**
+ * Without this annotation Claude Code saves large results to a file on the REMOTE host and returns a
+ * 2 KB preview. Bridged routes disable the remote file tools, so the model could never read it.
+ */
+const MAX_RESULT_SIZE_META = "anthropic/maxResultSizeChars";
+const MAX_RESULT_SIZE_CHARS = 500_000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const PLAN_REFUSAL =
   "This tool is blocked in plan / read-only mode. Only read-only inspection tools may run until the user switches out of plan mode.";
 
 /**
- * Local tools hidden in Route C (cross-host `dsh-remote` Plugin SSH mode) so Claude on Host Y
- * NEVER reads/writes the local host's empty mirror directory or runs local commands.
+ * The only non-`rw_*` tools exposed in Route C (cross-host `dsh-remote` Plugin SSH mode). None of them
+ * touches local files, runs local commands, or starts local agents. This is an allowlist on purpose:
+ * a tool added by DSH or another plugin must stay hidden until it is reviewed here.
  */
-export const ROUTE_C_HIDDEN: ReadonlySet<string> = new Set([
-  "read",
-  "write",
-  "edit",
-  "multi_edit",
-  "str_replace_editor",
-  "apply_patch",
-  "glob",
-  "grep",
-  "ls",
-  "bash",
-  "pwsh",
-  "run_code",
-  "working_directory",
-  "enter_worktree",
-  "exit_worktree",
-  "terminal_read",
-  "terminal_list",
-  "user_terminal_read",
-  "user_terminal_list",
+export const ROUTE_C_LOCAL_ALLOWED: ReadonlySet<string> = new Set([
+  "ask_user_question",
+  "todo_read",
+  "todo_write",
+  "web_search",
+  "web_fetch",
+  "get_goal",
+  "create_goal",
+  "update_goal",
 ]);
 
 /** Local tools hidden in Route A (only `run_code`, which is DSH's code-mode executor transport). */
@@ -138,7 +134,7 @@ export function filterToolsForRoute(
         "Route C (cross-host bridge) requires dsh-remote Plugin SSH tools (rw_read_file, rw_exec) on this session, but they are not available. Ensure dsh-remote is enabled and in Plugin SSH mode; refusing to fall back to local mirror tools (fail-closed).",
       );
     }
-    return allTools.filter((t) => !ROUTE_C_HIDDEN.has(t.name));
+    return allTools.filter((t) => t.name.startsWith("rw_") || ROUTE_C_LOCAL_ALLOWED.has(t.name));
   }
 
   return allTools.filter((t) => !ROUTE_A_HIDDEN.has(t.name));
@@ -493,7 +489,7 @@ export class LoopbackMcpBridge {
           annotations: { readOnlyHint: isToolReadOnly(t.name) },
           // Always load every bridged tool up front so `--tools ""` never hides deferred tools
           // behind a disabled ToolSearch.
-          _meta: { [ALWAYS_LOAD_META]: true },
+          _meta: { [ALWAYS_LOAD_META]: true, [MAX_RESULT_SIZE_META]: MAX_RESULT_SIZE_CHARS },
         }));
 
         return reply({ tools: listed });

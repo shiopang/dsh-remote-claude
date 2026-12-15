@@ -593,7 +593,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       },
     } as unknown as PluginContext;
 
-    const tunnelPool = new TunnelPool();
+    // Fixed range: this test listens locally, and Windows reserves blocks of the default range.
+    const tunnelPool = new TunnelPool({ minPort: 46300, maxPort: 46399 });
     let adapterRef: RemoteClaudeAdapter | undefined;
     const bridge = new LoopbackMcpBridge({
       ctx: fakeCtx,

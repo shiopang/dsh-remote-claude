@@ -38,6 +38,8 @@ export interface DshSession {
 export interface DshAgent {
   readonly id: SessionId;
   readonly session?: DshSession;
+  /** `running` for the whole turn, including while a tool waits for the user's approval. */
+  readonly status?: "idle" | "running";
 }
 
 export interface DshToolsRegistry {

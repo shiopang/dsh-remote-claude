@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-claude",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "Remote SSH Claude Code plugin for DeepSeek Harness (DSH): drives remote Claude Code over SSH with an ephemeral-token loopback MCP bridge (-R tunnel) and unified A/B/C/D workspace routing.",
   "author": "shiopang <shiopangwork@gmail.com>",
@@ -73,10 +73,18 @@
     "@deepseek-ai/schemastery": "^3.18.0"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-brand": { "optional": true },
-    "@deepseek-ai/dsh-llm": { "optional": true },
-    "@deepseek-ai/cordis": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true }
+    "@deepseek-ai/dsh-brand": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.4",

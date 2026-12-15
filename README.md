@@ -14,7 +14,7 @@
 |---|---|---|---|
 | **路由 A（本地桥接）** | **本机工作区** + 远端主机 `Y` 上的 Claude | 本机 DSH 工具 | 在驱动远端 Claude 的 SSH 连接上建立 `-R` 回环反向隧道，关闭远端内置工具，所有文件读写与命令经本机 DSH 审批、沙箱与 diff 卡片执行 |
 | **路由 B（同机直连）** | **远程工作区（主机 `X`）** + 同主机 `X` 上的 Claude | 远端 `X` 原生工具 | 自动将本地镜像路径（含子目录）映射为远端真实路径，直接使用远端原生工具，免开隧道 |
-| **路由 C（跨机桥接）** | **远程工作区（主机 `X`）** + 主机 `Y` 上的 Claude（`Y ≠ X`） | 主机 `X`（经远程工具集） | 通过 `-R` 隧道连回本机 MCP 桥，隐藏全部本机文件/Shell/终端工具，仅暴露远端 `rw_*` 工具交由本机转发至主机 `X` 执行；缺少 `rw_*` 工具时 **fail-closed** |
+| **路由 C（跨机桥接）** | **远程工作区（主机 `X`）** + 主机 `Y` 上的 Claude（`Y ≠ X`） | 主机 `X`（经远程工具集） | 通过 `-R` 隧道连回本机 MCP 桥，按白名单只暴露远端 `rw_*` 工具（由本机转发至主机 `X` 执行）和少数不接触本机文件与命令的工具（提问、待办、目标、网页搜索与抓取）；其他工具一律隐藏，缺少 `rw_*` 工具时 **fail-closed** |
 | **路由 D（远端回退）** | 本机工作区 + 显式关闭隧道桥（`bridge: false` 或 `route: "direct"`） | 远端 `Y`（`$HOME`）原生工具 | 保守回退，不建立反向隧道 |
 
 ---
@@ -90,7 +90,7 @@ npm run build
 npm pack
 
 $pnpm = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.cjs"
-node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "file:<repo-path>/dsh-remote-claude-0.2.1.tgz"
+node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "file:<repo-path>/dsh-remote-claude-<version>.tgz"
 ```
 
 确认 `~/.dsh/profiles/desktop/package.json` 的 `dsh.profile.bundles` 包含 `"dsh-remote-claude"` 后**完全退出并重启 DSH Desktop** 即可生效。如需卸载，执行 `node $pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" remove dsh-remote-claude` 并移除对应配置项即可。

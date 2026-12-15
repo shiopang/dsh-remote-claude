@@ -3,6 +3,11 @@ import { isSshHost } from "./config.js";
 export const KEY_ENV = "DSH_RC_MCP_KEY";
 export const KEY_HEADER = "x-dsh-remote-claude-key";
 export const MCP_PATH = "/dsh-remote-claude/mcp";
+/**
+ * How long the remote CLI waits for one bridged tool call. The wait includes the user's approval, so
+ * it must comfortably outlast an unattended prompt (and stay below the 2^31-1 ms timer limit).
+ */
+export const MCP_TOOL_TIMEOUT_MS = 24 * 60 * 60_000;
 
 export interface TunnelForward {
   localPort: number;
@@ -151,7 +156,7 @@ export function buildSshInvocation(input: SshInvocationInput): SshInvocation {
   const remoteCmd = needsReader ? `sh -c ${shq(FAR_CREDENTIALS_READ)} sh ${cli}` : cli;
 
   const envPairs: Array<[string, string]> = [
-    ["MCP_TOOL_TIMEOUT", String(input.mcpToolTimeoutMs ?? 3_600_000)],
+    ["MCP_TOOL_TIMEOUT", String(input.mcpToolTimeoutMs ?? MCP_TOOL_TIMEOUT_MS)],
   ];
   const envStr = envPairs.map(([k, v]) => `${k}=${shq(v)}`).join(" ");
 
