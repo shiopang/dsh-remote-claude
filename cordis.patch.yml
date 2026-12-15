@@ -1,0 +1,6 @@
+# dsh-remote-claude bundle patch: mounts the standalone Remote Claude plugin without
+# colliding with dsh-oh-my-claude (distinct row id, provider ids, MCP path, and state).
+- insert:
+    - id: dsh-remote-claude
+      name: 'dsh-remote-claude'
+      config: {}

@@ -1,0 +1,435 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { homedir } from "node:os";
+import path from "node:path";
+import { boxProviderId, isSshHost } from "./config.js";
+import type { PermissionModeSetting, PluginConfig, RemoteBoxConfig, RoutePreference } from "./config.js";
+import { getOptionalService } from "./dsh.js";
+import type { DshWebServer, PluginContext } from "./dsh.js";
+import type { UsageSnapshot } from "./usage.js";
+
+export const SETTINGS_API_PREFIX = "/dsh-remote-claude/api";
+const MAX_API_BODY_BYTES = 256 * 1024;
+
+export interface SettingsStoreOptions {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}
+
+export function settingsFilePath(opts: SettingsStoreOptions = {}): string {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const base = env.DSH_HOME && env.DSH_HOME.trim() ? env.DSH_HOME.trim() : path.join(home, ".dsh");
+  return path.join(base, "remote-claude", "settings.json");
+}
+
+const MAX_PERSISTED_STARTED_SESSIONS = 2_000;
+
+export function startedSessionsFilePath(opts: SettingsStoreOptions = {}): string {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const base = env.DSH_HOME && env.DSH_HOME.trim() ? env.DSH_HOME.trim() : path.join(home, ".dsh");
+  return path.join(base, "remote-claude", "started-sessions.json");
+}
+
+/** Load persisted started remote session keys (`host\0sessionId`) across DSH restarts. */
+export function loadStartedSessions(opts: SettingsStoreOptions = {}): Set<string> {
+  const file = startedSessionsFilePath(opts);
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(raw)) {
+      return new Set();
+    }
+    return new Set(raw.filter((x): x is string => typeof x === "string" && x.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Best-effort persist started remote session keys so DSH restarts use `--resume` cleanly. */
+export function saveStartedSessions(
+  keys: ReadonlySet<string>,
+  opts: SettingsStoreOptions = {},
+): void {
+  try {
+    const file = startedSessionsFilePath(opts);
+    mkdirSync(path.dirname(file), { recursive: true });
+    const list = [...keys];
+    const trimmed =
+      list.length > MAX_PERSISTED_STARTED_SESSIONS
+        ? list.slice(list.length - MAX_PERSISTED_STARTED_SESSIONS)
+        : list;
+    writeFileSync(file, JSON.stringify(trimmed), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Non-fatal: in-memory tracking still works for the live process.
+  }
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+const VALID_ROUTES = new Set<RoutePreference>(["auto", "bridge", "direct"]);
+
+/** Normalize current and legacy route preference values (`B` -> `bridge`, `A` -> `direct`). */
+export function normalizeRoutePreference(value: unknown): RoutePreference | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  if (value === "B") return "bridge";
+  if (value === "A") return "direct";
+  return VALID_ROUTES.has(value as RoutePreference) ? (value as RoutePreference) : undefined;
+}
+const VALID_PERMISSIONS = new Set<PermissionModeSetting>([
+  "dsh",
+  "acceptEdits",
+  "bypassPermissions",
+  "plan",
+  "dontAsk",
+  "auto",
+]);
+
+function sanitizeBox(raw: unknown, existingByName: Map<string, RemoteBoxConfig>): RemoteBoxConfig | undefined {
+  if (!isObject(raw)) {
+    return undefined;
+  }
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  const host = typeof raw.host === "string" ? raw.host.trim() : "";
+  if (!name || name.length > 40 || !boxProviderId(name) || !isSshHost(host)) {
+    return undefined;
+  }
+
+  const prev = existingByName.get(boxProviderId(name));
+  const oauthToken =
+    typeof raw.oauthToken === "string"
+      ? raw.oauthToken
+      : raw.clearOauthToken === true
+        ? ""
+        : (prev?.oauthToken ?? "");
+
+  const models = Array.isArray(raw.models)
+    ? raw.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0).map((m) => m.trim())
+    : (prev?.models ?? []);
+
+  return {
+    name,
+    host,
+    bridge: typeof raw.bridge === "boolean" ? raw.bridge : (prev?.bridge ?? true),
+    command: typeof raw.command === "string" ? raw.command.trim() : (prev?.command ?? ""),
+    oauthToken,
+    models,
+  };
+}
+
+/** Merge persisted settings.json over cordis.patch.yml config defaults. */
+export function loadEffectiveConfig(
+  baseConfig: PluginConfig,
+  opts: SettingsStoreOptions = {},
+): PluginConfig {
+  const file = settingsFilePath(opts);
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!isObject(raw)) {
+      return baseConfig;
+    }
+    const merged = applySettingsPatch(baseConfig, raw);
+    return merged.ok ? merged.config : baseConfig;
+  } catch {
+    return baseConfig;
+  }
+}
+
+/** Persist settings to `$DSH_HOME/remote-claude/settings.json`. */
+export function saveEffectiveConfig(config: PluginConfig, opts: SettingsStoreOptions = {}): void {
+  const file = settingsFilePath(opts);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(config, null, 2), { encoding: "utf8", mode: 0o600 });
+}
+
+export type PatchResult =
+  | { ok: true; config: PluginConfig }
+  | { ok: false; error: string };
+
+/** Validate and apply a partial settings update onto `current`. */
+export function applySettingsPatch(
+  current: PluginConfig,
+  patch: Record<string, unknown>,
+): PatchResult {
+  const next: PluginConfig = {
+    ...current,
+    boxes: current.boxes.map((b) => ({ ...b, models: [...b.models] })),
+  };
+
+  if (patch.route !== undefined) {
+    const normalized = normalizeRoutePreference(patch.route);
+    if (!normalized) {
+      return { ok: false, error: `Invalid route: ${String(patch.route)}` };
+    }
+    next.route = normalized;
+  }
+
+  if (patch.dshRemoteCwdMapping !== undefined) {
+    if (typeof patch.dshRemoteCwdMapping !== "boolean") {
+      return { ok: false, error: "dshRemoteCwdMapping must be a boolean" };
+    }
+    next.dshRemoteCwdMapping = patch.dshRemoteCwdMapping;
+  }
+
+  if (patch.simplifyModels !== undefined) {
+    if (typeof patch.simplifyModels !== "boolean") {
+      return { ok: false, error: "simplifyModels must be a boolean" };
+    }
+    next.simplifyModels = patch.simplifyModels;
+  }
+
+  if (patch.command !== undefined) {
+    if (typeof patch.command !== "string" || !patch.command.trim()) {
+      return { ok: false, error: "command must be a non-empty string" };
+    }
+    next.command = patch.command.trim();
+  }
+
+  if (patch.permissionMode !== undefined) {
+    if (
+      typeof patch.permissionMode !== "string" ||
+      !VALID_PERMISSIONS.has(patch.permissionMode as PermissionModeSetting)
+    ) {
+      return { ok: false, error: `Invalid permissionMode: ${String(patch.permissionMode)}` };
+    }
+    next.permissionMode = patch.permissionMode as PermissionModeSetting;
+  }
+
+  if (patch.maxProcesses !== undefined) {
+    const n = Number(patch.maxProcesses);
+    if (!Number.isInteger(n) || n < 1 || n > 16) {
+      return { ok: false, error: "maxProcesses must be an integer between 1 and 16" };
+    }
+    next.maxProcesses = n;
+  }
+
+  if (patch.idleTimeoutMs !== undefined) {
+    const n = Number(patch.idleTimeoutMs);
+    if (!Number.isInteger(n) || n < 10_000 || n > 7_200_000) {
+      return { ok: false, error: "idleTimeoutMs must be an integer between 10000 and 7200000" };
+    }
+    next.idleTimeoutMs = n;
+  }
+
+  if (patch.processIdleMs !== undefined) {
+    const n = Number(patch.processIdleMs);
+    if (!Number.isInteger(n) || n < 10_000 || n > 7_200_000) {
+      return { ok: false, error: "processIdleMs must be an integer between 10000 and 7200000" };
+    }
+    next.processIdleMs = n;
+  }
+
+  if (patch.debug !== undefined) {
+    if (typeof patch.debug !== "boolean") {
+      return { ok: false, error: "debug must be a boolean" };
+    }
+    next.debug = patch.debug;
+  }
+
+  if (patch.boxes !== undefined) {
+    if (!Array.isArray(patch.boxes)) {
+      return { ok: false, error: "boxes must be an array" };
+    }
+    const existingById = new Map(current.boxes.map((b) => [boxProviderId(b.name), b]));
+    const boxes: Array<RemoteBoxConfig> = [];
+    const seenIds = new Set<string>();
+
+    for (const raw of patch.boxes) {
+      const box = sanitizeBox(raw, existingById);
+      if (!box) {
+        return {
+          ok: false,
+          error: "Each box requires a valid name (1-40 chars) and safe SSH host (no spaces or leading '-')",
+        };
+      }
+      const pid = boxProviderId(box.name);
+      if (seenIds.has(pid)) {
+        return { ok: false, error: `Duplicate box name: "${box.name}"` };
+      }
+      seenIds.add(pid);
+      boxes.push(box);
+    }
+
+    next.boxes = boxes;
+  }
+
+  return { ok: true, config: next };
+}
+
+export interface BoxStatusSnapshot {
+  providerId: string;
+  name: string;
+  host: string;
+  bridge: boolean;
+  command: string;
+  hasOauthToken: boolean;
+  models: Array<string>;
+  probedCount: number;
+  lastProbedAt: number;
+  probing: boolean;
+  listedModels: Array<{ id: string; name: string; contextWindow: number }>;
+  allModelsCount: number;
+}
+
+export interface SettingsRouteHost {
+  getSnapshot(): {
+    config: Omit<PluginConfig, "boxes">;
+    boxes: Array<BoxStatusSnapshot>;
+  };
+  updateSettings(patch: Record<string, unknown>): Promise<PatchResult>;
+  probeModels(providerId?: string): Promise<void>;
+  getUsage(providerId?: string): UsageSnapshot | { boxes: Array<UsageSnapshot> } | undefined;
+  refreshUsage(providerId?: string): Promise<UsageSnapshot | { boxes: Array<UsageSnapshot> } | undefined>;
+  log(level: "info" | "warn" | "error" | "debug", msg: string): void;
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Array<Buffer> = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_API_BODY_BYTES) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) {
+    return {};
+  }
+  const parsed: unknown = JSON.parse(text);
+  if (!isObject(parsed)) {
+    throw new Error("Request body must be a JSON object");
+  }
+  return parsed;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+/** Register `/dsh-remote-claude/api/*` routes on DSH's webServer for the Settings UI. */
+export function registerSettingsRoutes(ctx: PluginContext, host: SettingsRouteHost): void {
+  const createHandler = () => async (req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url ?? "/", "http://dsh");
+    const sub = url.pathname.startsWith(SETTINGS_API_PREFIX)
+      ? url.pathname.slice(SETTINGS_API_PREFIX.length)
+      : url.pathname;
+
+    try {
+      if (sub === "/settings" && req.method === "GET") {
+        sendJson(res, 200, host.getSnapshot());
+        return;
+      }
+
+      if (sub === "/settings" && req.method === "PUT") {
+        const body = await readJsonBody(req);
+        const result = await host.updateSettings(body);
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, host.getSnapshot());
+        return;
+      }
+
+      if (sub === "/probe" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const providerId = typeof body.providerId === "string" ? body.providerId : undefined;
+        await host.probeModels(providerId);
+        sendJson(res, 200, host.getSnapshot());
+        return;
+      }
+
+      if (sub === "/usage" && req.method === "GET") {
+        const providerId = url.searchParams.get("provider") || undefined;
+        const usage = host.getUsage(providerId);
+        if (!usage) {
+          sendJson(res, 404, { error: `Unknown provider: ${providerId ?? ""}` });
+          return;
+        }
+        sendJson(res, 200, usage);
+        return;
+      }
+
+      if (sub === "/usage/refresh" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const providerId = typeof body.providerId === "string" ? body.providerId : undefined;
+        const usage = await host.refreshUsage(providerId);
+        if (!usage) {
+          sendJson(res, 404, { error: `Unknown provider: ${providerId ?? ""}` });
+          return;
+        }
+        sendJson(res, 200, usage);
+        return;
+      }
+
+      sendJson(res, 404, { error: "not found" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      host.log("warn", `settings api error: ${msg}`);
+      sendJson(res, 500, { error: msg });
+    }
+  };
+
+  const mountOn = (targetCtx: PluginContext, ws: DshWebServer) => {
+    const handler = createHandler();
+    try {
+      if (typeof targetCtx.effect === "function") {
+        targetCtx.effect(
+          () =>
+            ws.register({
+              kind: "prefix",
+              path: SETTINGS_API_PREFIX,
+              auth: "required",
+              handler,
+            }),
+          "dsh-remote-claude-settings-routes",
+        );
+      } else {
+        ws.register({
+          kind: "prefix",
+          path: SETTINGS_API_PREFIX,
+          auth: "required",
+          handler,
+        });
+      }
+      host.log("info", `settings API registered at ${SETTINGS_API_PREFIX}`);
+    } catch (err) {
+      host.log(
+        "warn",
+        `failed to register settings API: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  // Never access `ctx.webServer` directly on an uninjected Cordis v4 context (throws without inject).
+  // Prefer `ctx.inject(["webServer"], ...)` so registration lives in the webServer-scoped fiber.
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["webServer"], (sctx) => {
+      const ws = getOptionalService(sctx, "webServer");
+      if (ws) {
+        mountOn(sctx, ws);
+      }
+    });
+    return;
+  }
+
+  const ws = getOptionalService(ctx, "webServer");
+  if (ws) {
+    mountOn(ctx, ws);
+  }
+}
