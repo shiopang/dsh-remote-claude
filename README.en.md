@@ -24,7 +24,7 @@ The plugin automatically chooses a route based on workspace ownership and target
 1. **Per-spawn session-bound ephemeral tokens**: Every tunneled spawn mints a fresh random UUID strictly bound to `(sessionId, host, route)` and revokes it immediately on exit; cross-session requests are rejected with `403`.
 2. **No credentials in `argv` or remote disk**: Optional OAuth tokens and MCP bridge keys travel strictly over stdin via a two-line POSIX `IFS= read -r` reader before `exec "$@"`.
 3. **Clean `-R` tunnel lifecycle**: Forces `-o ControlMaster=no -o ControlPath=none -o ControlPersist=no -o ExitOnForwardFailure=yes` ahead of `--` so remote listeners close immediately on exit, and cools down/retries port conflicts up to 5 times while preserving `--resume`.
-4. **Write serialization & Plan-mode safety**: Uses an explicit 8-tool read-only allowlist for remote `rw_*` tools to govern `readOnlyHint` and plan/read-only mode gating, preventing concurrent write races.
+4. **Write serialization & Plan-mode safety**: Uses an explicit 8-tool read-only allowlist for remote `rw_*` tools to govern `readOnlyHint` and plan/read-only mode gating, preventing concurrent write races. In plan mode, local tools are limited to read-only ones plus those that leave the workspace untouched (questions, todos, skills, leaving plan mode).
 5. **Startup async model discovery & simplified picker**: Asynchronously queries each remote CLI via read-only `list_models` on startup and refreshes the picker live; `simplifyModels` (enabled by default) keeps only the latest version per model family in the chat picker while still resolving older pinned models for existing sessions.
 
 ---

@@ -16,7 +16,8 @@ const ALWAYS_LOAD_META = "anthropic/alwaysLoad";
  */
 const MAX_RESULT_SIZE_META = "anthropic/maxResultSizeChars";
 const MAX_RESULT_SIZE_CHARS = 500_000;
-const MAX_BODY_BYTES = 1024 * 1024;
+/** Large enough for whole-file writes; callers already hold a per-process token. */
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const PLAN_REFUSAL =
   "This tool is blocked in plan / read-only mode. Only read-only inspection tools may run until the user switches out of plan mode.";
 
@@ -81,6 +82,23 @@ export const LOCAL_PLAN_SAFE_TOOLS: ReadonlySet<string> = new Set([
   "working_directory",
 ]);
 
+/**
+ * Tools that change only conversation or planning state. They stay usable in plan mode (asking,
+ * tracking work, and leaving plan mode are part of planning) but are not read-only for concurrency.
+ */
+export const PLAN_INTERACTION_TOOLS: ReadonlySet<string> = new Set([
+  "ask_user_question",
+  "exit_plan_mode",
+  "todo_write",
+  "skill",
+  "read_image",
+  "list_agents",
+  "get_goal",
+  "update_goal",
+  "schedule_list",
+  "schedule_view",
+]);
+
 /** True when a bridged tool is strictly read-only and safe to run concurrently (`readOnlyHint: true`). */
 export function isToolReadOnly(toolName: string): boolean {
   if (toolName.startsWith("rw_")) {
@@ -103,7 +121,7 @@ export function planRefusesTool(toolName: string, mode: string | undefined): boo
     return true;
   }
 
-  if (LOCAL_PLAN_SAFE_TOOLS.has(toolName)) {
+  if (LOCAL_PLAN_SAFE_TOOLS.has(toolName) || PLAN_INTERACTION_TOOLS.has(toolName)) {
     return false;
   }
 
@@ -193,7 +211,7 @@ async function readJsonBody(req: IncomingMessage): Promise<JsonRpcRequest> {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
-      throw new Error("MCP request body exceeded 1 MiB limit");
+      throw new Error("MCP request body exceeded 16 MiB limit");
     }
     chunks.push(buf);
   }

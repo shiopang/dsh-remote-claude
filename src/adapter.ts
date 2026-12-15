@@ -32,7 +32,9 @@ import {
   BUILTIN_MODELS,
   EFFORTS_ALL,
   inferContextWindow,
+  matchKnownModel,
   MODEL_PROBE_FIRST_WAIT_MS,
+  MODEL_PROBE_RETRY_MS,
   MODEL_PROBE_TTL_MS,
   probeRemoteCliModels,
 } from "./models.js";
@@ -42,6 +44,7 @@ import {
   buildTunnelMcpUrl,
   buildUserTurnLine,
   formatInterjection,
+  hashEndpoint,
   hashSystemPrompt,
   RemoteClaudeProcess,
   specKey,
@@ -137,25 +140,49 @@ function formatTrailingToolResults(messages: ReadonlyArray<RequestMessage>): str
 }
 
 /**
- * Build the prompt sent to a fresh (non-resuming) or one-shot auxiliary Claude process.
- * When `messages` contains prior assistant/tool exchanges (e.g. `purpose: "compaction"`, switching
- * models mid-session, or recovering after a mid-relay process exit / DSH restart), earlier turns
- * and trailing tool results are preserved instead of sending an empty user turn.
+ * Find where turns produced by OTHER providers begin, or `undefined` when this provider answered last.
+ * The remote transcript contains only this provider's turns, so everything after its last answer must
+ * be sent along. Assistant messages without a recorded provider count as this provider's own.
+ */
+function foreignHistoryStart(
+  messages: ReadonlyArray<RequestMessage>,
+  providerId: string,
+): number | undefined {
+  let sawForeign = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== "assistant") continue;
+    const provider = (m.source as { provider?: unknown } | undefined)?.provider;
+    if (typeof provider !== "string" || provider === providerId) {
+      return sawForeign ? i + 1 : undefined;
+    }
+    sawForeign = true;
+  }
+  return sawForeign ? 0 : undefined;
+}
+
+/**
+ * Build the prompt for one Claude turn.
+ *
+ * `historyStart` is the first message the remote transcript does not contain: `0` for a fresh or
+ * one-shot process, the start of another provider's turns after switching models, or `undefined` when
+ * the transcript is complete. Earlier turns and trailing tool results are then sent as text.
  *
  * `recoverToolResults` is for a newly spawned `--resume` process: its transcript stops at the tool call,
  * so results DSH already recorded are sent together with the newer user message.
  */
 function buildTurnPrompt(
   messages: ReadonlyArray<RequestMessage>,
-  includeHistory: boolean,
+  historyStart: number | undefined,
   recoverToolResults = false,
 ): string {
+  const includeHistory = historyStart !== undefined;
   const latestUser = extractLatestUserPrompt(messages);
   const trailingTools =
     latestUser && (includeHistory || !recoverToolResults) ? "" : formatTrailingToolResults(messages);
   const latest = [trailingTools, latestUser].filter(Boolean).join("\n\n");
 
-  if (!includeHistory) {
+  if (historyStart === undefined) {
     return latest;
   }
 
@@ -182,12 +209,12 @@ function buildTurnPrompt(
     }
   }
 
-  if (tailStart <= 0) {
+  if (tailStart <= historyStart) {
     return latest;
   }
 
   const historyLines: Array<string> = [];
-  for (let i = 0; i < tailStart; i++) {
+  for (let i = historyStart; i < tailStart; i++) {
     const m = messages[i];
     if (!m) continue;
     if (m.role === "user") {
@@ -321,9 +348,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
   private readonly startedSessions: Set<string>;
   private readonly sessionModes = new Map<string, string>();
   private readonly sessionRoutes = new Map<string, BridgeRoute>();
-  private readonly probeAbort = new AbortController();
+  private probeAbort = new AbortController();
   private probedModels: Array<ProbedCliModel> = [];
   private probedAt = 0;
+  private probeFailedAt = 0;
+  private probeError?: string;
   private probeInFlight?: Promise<Array<ProbedCliModel>>;
 
   constructor(deps: RemoteClaudeAdapterDeps) {
@@ -395,6 +424,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     this.ctx.logger?.[level]?.(`[${this.providerId}] ${msg}`);
   }
 
+  /** Identity of the connection settings; a live process started with another one is not reused. */
+  private get endpoint(): string {
+    return hashEndpoint(this.box.host, this.remoteCommand, this.box.oauthToken);
+  }
+
   private get remoteCommand(): string {
     return this.box.command.trim() || this.config.command.trim() || "claude";
   }
@@ -420,6 +454,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
   updateRuntime(nextConfig: PluginConfig, nextBox: RemoteBoxConfig): void {
     const prevSimplify = this.config.simplifyModels;
     const prevHost = this.box.host;
+    const prevEndpoint = this.endpoint;
     const prevModels = JSON.stringify(this.box.models);
 
     this.config = nextConfig;
@@ -428,6 +463,12 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     if (prevHost !== nextBox.host) {
       this.probedModels = [];
       this.probedAt = 0;
+    }
+    if (prevEndpoint !== this.endpoint) {
+      // Drop a probe still running against the old settings: its answer must not be attributed here.
+      this.probeAbort.abort();
+      this.probeAbort = new AbortController();
+      this.probeInFlight = undefined;
       void this.probeModelsAsync(true);
     }
 
@@ -461,6 +502,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         contextWindow: m.contextWindow,
       })),
       allModelsCount: all.length,
+      ...(this.probeError ? { probeError: this.probeError } : {}),
     };
   }
 
@@ -476,7 +518,21 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     if (!force && this.probedAt > 0 && Date.now() - this.probedAt < MODEL_PROBE_TTL_MS) {
       return Promise.resolve(this.probedModels);
     }
+    if (
+      !force &&
+      this.probeFailedAt > this.probedAt &&
+      Date.now() - this.probeFailedAt < MODEL_PROBE_RETRY_MS
+    ) {
+      return Promise.resolve(this.probedModels);
+    }
 
+    const signal = this.probeAbort.signal;
+    const recordFailure = (reason: string) => {
+      if (signal.aborted) return;
+      this.probeFailedAt = Date.now();
+      this.probeError = reason;
+      this.log("warn", `model probe on ${this.box.host} failed, keeping the current list: ${reason}`);
+    };
     const prevSig = JSON.stringify(this.probedModels);
     const run = probeRemoteCliModels({
       host: this.box.host,
@@ -484,25 +540,25 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       oauthToken: this.box.oauthToken || undefined,
       spawnFn: this.spawnFn,
       timeoutMs: this.modelProbeTimeoutMs,
-      signal: this.probeAbort.signal,
+      signal,
+      onFailure: recordFailure,
     })
       .then((models) => {
-        if (models.length > 0) {
+        if (models.length > 0 && !signal.aborted) {
           this.probedModels = models;
           this.probedAt = Date.now();
+          this.probeError = undefined;
           this.log("info", `probed ${models.length} live model(s) from ${this.box.host}`);
           if (JSON.stringify(models) !== prevSig) {
             this.ctx.emit?.("llm/models-updated", this.providerId);
           }
-        } else {
-          this.log(
-            "debug",
-            `remote model probe on ${this.box.host} returned no models; keeping current catalog`,
-          );
         }
         return this.probedModels;
       })
-      .catch(() => this.probedModels)
+      .catch((err: unknown) => {
+        recordFailure(err instanceof Error ? err.message : String(err));
+        return this.probedModels;
+      })
       .finally(() => {
         if (this.probeInFlight === run) {
           this.probeInFlight = undefined;
@@ -551,7 +607,8 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     const entries = this.fullCatalogEntries();
     const found =
       entries.find((m) => m.id === model) ??
-      BUILTIN_MODELS.find((m) => m.id === model || model.startsWith(m.id));
+      // Same model with a date or `[1m]` suffix; never a different version that merely shares a prefix.
+      matchKnownModel(model, BUILTIN_MODELS);
 
     const info: LlmResolvedModelInfo = {
       provider,
@@ -559,7 +616,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       name: found?.name ?? model,
       ...(found?.description ? { description: found.description } : {}),
       inputModalities: ["text"] as const,
-      context: { contextWindow: found?.contextWindow ?? inferContextWindow(model, undefined, undefined) },
+      context: { contextWindow: inferContextWindow(model, undefined, found) },
     };
 
     const efforts = found ? found.efforts : EFFORTS_ALL;
@@ -681,7 +738,15 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     return process.cwd();
   }
 
-  private sessionSandboxMode(sessionId: string | undefined): string | undefined {
+  /**
+   * Resolve the session's sandbox mode. A custom combination of sandbox and approval settings matches
+   * no named preset: on bridged routes DSH itself enforces both, so its actual sandbox mode is used.
+   * Elsewhere remote native tools bypass DSH approvals, so a custom combination stays fail-closed.
+   */
+  private sessionSandboxMode(
+    sessionId: string | undefined,
+    bridged: boolean,
+  ): string | undefined {
     if (!sessionId) {
       return undefined;
     }
@@ -694,6 +759,16 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       return undefined;
     }
     const presetName = svc.current(session);
+    if (presetName === "custom") {
+      if (!bridged) {
+        return undefined;
+      }
+      try {
+        return getOptionalService(this.ctx, "sandboxPolicy")?.resolve({ session }).mode;
+      } catch {
+        return undefined;
+      }
+    }
     if (typeof svc.resolve === "function") {
       try {
         const resolved = svc.resolve(presetName);
@@ -701,7 +776,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           return resolved.sandbox;
         }
       } catch {
-        // `resolve("custom")` or unknown custom preset names throw: fall through fail-closed.
+        // Unknown preset names throw: fail closed.
         return undefined;
       }
     }
@@ -822,7 +897,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         throw err;
       }
 
-      const sandboxMode = this.sessionSandboxMode(rawSessionId);
+      const sandboxMode = this.sessionSandboxMode(rawSessionId, decision.useBridge);
       permissionMode = resolvePermissionMode(this.config.permissionMode, sandboxMode);
 
       if (isPersistent) {
@@ -864,6 +939,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       mode: permissionMode,
       bridgeRoute: decision.route,
       remoteCwd: decision.remoteCwd,
+      endpoint: this.endpoint,
       sessionId: isPersistent ? dshSessionId : null,
       ...(purpose ? {} : { systemHash: hashSystemPrompt(options.system) }),
     };
@@ -970,6 +1046,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           owner: decision.owner,
           extraSystemPrompt: options.system,
           purpose,
+          onSystemPromptTruncated: (from, to) =>
+            this.log(
+              "warn",
+              `system prompt shortened from ${from} to ${to} characters to fit the Windows command line; later instructions were dropped`,
+            ),
         });
 
         const host = this.box.host;
@@ -1056,7 +1137,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           call.resolve({ text, isError: Boolean(msg?.isError) });
         }
       } else {
-        const prompt = buildTurnPrompt(options.messages, spawnedFreshProcess, spawnedResumedProcess);
+        const prompt = buildTurnPrompt(
+          options.messages,
+          spawnedFreshProcess ? 0 : foreignHistoryStart(options.messages, this.providerId),
+          spawnedResumedProcess,
+        );
         activeProc.writeLine(buildUserTurnLine(prompt));
         if (!isPersistent) {
           activeProc.endStdin();
@@ -1235,7 +1320,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         activeProc.remotePort !== undefined &&
         isForwardFailureStderr(activeProc.stderr)
       ) {
-        this.tunnelPool.markConflict(this.box.host, activeProc.remotePort);
+        this.tunnelPool.markConflict(activeProc.host, activeProc.remotePort);
         if (tunnelAttempt + 1 < MAX_TUNNEL_RETRIES) {
           this.log(
             "warn",
@@ -1317,9 +1402,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         };
       } else {
         const stderrNote = activeProc.stderr.trim();
-        const detail = stderrNote
-          ? `Remote Claude on ${this.box.host} exited (${activeProc.exitCode ?? "signal"}): ${stderrNote}`
-          : `Remote Claude on ${this.box.host} exited unexpectedly (code ${String(activeProc.exitCode)})`;
+        const detail = activeProc.spawnError
+          ? `Could not start ssh for ${activeProc.host}: ${activeProc.spawnError}`
+          : stderrNote
+            ? `Remote Claude on ${activeProc.host} exited (${activeProc.exitCode ?? "signal"}): ${stderrNote}`
+            : `Remote Claude on ${activeProc.host} exited unexpectedly (code ${String(activeProc.exitCode)})`;
         yield {
           type: "finish",
           reason: {
@@ -1440,6 +1527,8 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
     { adapter: RemoteClaudeAdapter; disposeAdapter: () => void; disposeDir: () => void }
   >();
   const sessionOwner = new Map<string, RemoteClaudeAdapter>();
+  /** Why a configured box could not be mounted, keyed by its entry in `currentConfig.boxes`. */
+  const mountErrors = new Map<RemoteBoxConfig, string>();
   const sessionRouteMap = new Map<string, BridgeRoute>();
   const sessionModeMap = new Map<string, string>();
 
@@ -1465,19 +1554,23 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
 
   const reconcileBoxes = (nextConfig: PluginConfig) => {
     currentConfig = nextConfig;
+    mountErrors.clear();
     const desired = new Map<string, RemoteBoxConfig>();
 
     for (const box of nextConfig.boxes) {
       const providerId = boxProviderId(box.name);
       if (!providerId) {
+        mountErrors.set(box, "invalid name");
         log("warn", `skipping box with invalid name: "${box.name}"`);
         continue;
       }
       if (!isSshHost(box.host)) {
+        mountErrors.set(box, "invalid SSH host");
         log("warn", `skipping box "${box.name}" with invalid SSH host: "${box.host}"`);
         continue;
       }
       if (desired.has(providerId)) {
+        mountErrors.set(box, "duplicate name");
         log("warn", `duplicate provider id "${providerId}" for box "${box.name}"; skipped`);
         continue;
       }
@@ -1563,6 +1656,7 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
       } catch (err) {
         disposeDir();
         const msg = err instanceof Error ? err.message : String(err);
+        mountErrors.set(box, msg);
         log("warn", `failed to register ${providerId}: ${msg}`);
       }
     }
@@ -1575,7 +1669,29 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
       const { boxes: _boxes, ...rest } = currentConfig;
       return {
         config: rest,
-        boxes: [...mounts.values()].map((m) => m.adapter.statusSnapshot()),
+        // Include boxes that failed to mount: the page saves this list back, so omitting one deletes it.
+        boxes: currentConfig.boxes.map((box): BoxStatusSnapshot => {
+          const mountError = mountErrors.get(box);
+          const mount = mounts.get(boxProviderId(box.name));
+          if (mount && mountError === undefined) {
+            return mount.adapter.statusSnapshot();
+          }
+          return {
+            providerId: "",
+            name: box.name,
+            host: box.host,
+            bridge: box.bridge,
+            command: box.command,
+            hasOauthToken: Boolean(box.oauthToken),
+            models: [...box.models],
+            probedCount: 0,
+            lastProbedAt: 0,
+            probing: false,
+            listedModels: [],
+            allModelsCount: 0,
+            mountError: mountError ?? "not mounted",
+          };
+        }),
       };
     },
     updateSettings: async (patch) => {

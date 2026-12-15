@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { Context } from "@deepseek-ai/cordis";
 import * as plugin from "../src/adapter.js";
 import type { PluginConfig } from "../src/config.js";
+import type { PluginContext } from "../src/dsh.js";
 import {
   applySettingsPatch,
   loadEffectiveConfig,
@@ -154,6 +155,50 @@ describe("Settings persistence, Cordis v4 webServer API & browser client bundle"
       assert.equal(warnings.length, 2);
       assert.equal(readdirSync(path.dirname(file)).some((f) => f.endsWith(".tmp")), false);
     } finally {
+      rmSync(dshHome, { recursive: true, force: true });
+    }
+  });
+
+  it("still lists a box that could not be mounted, so saving the page does not delete it", async () => {
+    const dshHome = mkdtempSync(path.join(tmpdir(), "rc-unmounted-"));
+    const prevDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = dshHome;
+    let handler!: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+    const cleanups: Array<() => void> = [];
+    const ctx = {
+      llm: {
+        registerConfigurableProviders: () => () => {},
+        registerAdapter: () => {
+          throw new Error("provider id already taken");
+        },
+      },
+      webServer: {
+        register: (route: { handler: typeof handler }) => {
+          handler = route.handler;
+          return () => {};
+        },
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const dispose = fn();
+        if (dispose) cleanups.push(dispose);
+      },
+    } as unknown as PluginContext;
+    const srv = createServer((req, res) => void handler(req, res));
+    try {
+      plugin.apply(ctx, DEFAULT_CFG);
+      await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+      const { port } = srv.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${port}${SETTINGS_API_PREFIX}/settings`);
+      const body = (await res.json()) as { boxes: Array<Record<string, unknown>> };
+      assert.equal(body.boxes.length, 1);
+      assert.equal(body.boxes[0]?.name, "dev-server");
+      assert.equal(body.boxes[0]?.mountError, "provider id already taken");
+      assert.equal(JSON.stringify(body).includes("kept-secret"), false);
+    } finally {
+      cleanups.forEach((fn) => fn());
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
       rmSync(dshHome, { recursive: true, force: true });
     }
   });

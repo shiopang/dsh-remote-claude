@@ -27,11 +27,21 @@ export interface ProcessSpec {
   mode: string;
   bridgeRoute: BridgeRoute;
   remoteCwd?: string;
+  /** Digest of the SSH target, CLI command, and credentials, so a settings change never reuses an old process. */
+  endpoint?: string;
   sessionId: string | null;
   systemHash?: string;
 }
 
 export const specKey = (spec: ProcessSpec): string => JSON.stringify(spec);
+
+/** Digest the connection settings a process was started with (hashed: it includes the OAuth token). */
+export function hashEndpoint(host: string, command: string, oauthToken: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([host, command, oauthToken]))
+    .digest("hex")
+    .slice(0, 16);
+}
 
 /** Compact content digest of `options.system` so mid-session system prompt updates trigger a clean respawn. */
 export function hashSystemPrompt(system: string | undefined): string | undefined {
@@ -63,7 +73,8 @@ export interface SpawnedChild {
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
-  done: Promise<{ exitCode: number | null; signal: string | null }>;
+  /** `spawnError` is set when the local executable could not be started at all. */
+  done: Promise<{ exitCode: number | null; signal: string | null; spawnError?: string }>;
   kill(): void;
 }
 
@@ -136,14 +147,14 @@ export const defaultSpawnFn: SpawnFn = (command, args, options) => {
   child.stdout.on("error", () => {});
   child.stderr.on("error", () => {});
 
-  const done = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
+  const done: SpawnedChild["done"] = new Promise((resolve) => {
     let settled = false;
-    const finish = (exitCode: number | null, signal: string | null) => {
+    const finish = (exitCode: number | null, signal: string | null, spawnError?: string) => {
       if (settled) return;
       settled = true;
-      resolve({ exitCode, signal });
+      resolve({ exitCode, signal, ...(spawnError ? { spawnError } : {}) });
     };
-    child.once("error", () => finish(-1, null));
+    child.once("error", (err) => finish(-1, null, err.message));
     child.once("close", (code, sig) => finish(code, sig));
   });
 
@@ -177,6 +188,8 @@ export interface BuildCliArgsInput {
   /** Auxiliary DSH call purpose (e.g. `"session-title"`, `"compaction"`). Runs one-shot without tools or session state. */
   purpose?: string;
   platform?: NodeJS.Platform;
+  /** Called when the system prompt had to be shortened to fit the Windows command line. */
+  onSystemPromptTruncated?: (originalChars: number, keptChars: number) => void;
 }
 
 /**
@@ -252,6 +265,9 @@ export function buildClaudeCliArgs(input: BuildCliArgsInput): Array<string> {
     }
     const budget = Math.max(2_000, MAX_WIN32_APPEND_SYSTEM_CHARS - bridgeCost);
     const safeExtra = truncateForWin32CommandLine(trimmedExtra, budget);
+    if (safeExtra !== trimmedExtra) {
+      input.onSystemPromptTruncated?.(trimmedExtra.length, safeExtra.length);
+    }
     return [safeExtra, bridgeNote].filter(Boolean).join("\n\n");
   };
 
@@ -390,6 +406,7 @@ export class RemoteClaudeProcess {
   lastUsed = Date.now();
   exitCode: number | null = null;
   exitSignal: string | null = null;
+  spawnError?: string;
 
   private readonly child: SpawnedChild;
   private readonly queue: Array<ProcessEvent> = [];
@@ -495,7 +512,7 @@ export class RemoteClaudeProcess {
       this.runCleanup();
     });
 
-    void this.child.done.then(({ exitCode, signal }) => {
+    void this.child.done.then(({ exitCode, signal, spawnError }) => {
       if (remainder.trim()) {
         this.parseLine(remainder.trim(), opts.log);
         remainder = "";
@@ -504,6 +521,7 @@ export class RemoteClaudeProcess {
       this.busy = false;
       this.exitCode = exitCode;
       this.exitSignal = signal;
+      this.spawnError = spawnError;
 
       // Reject any parked AND queued MCP relay requests so HTTP calls never hang after process death.
       this.rejectPendingRelays("Remote Claude Code process exited before tool result arrived");

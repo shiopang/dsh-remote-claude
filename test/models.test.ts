@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { RemoteClaudeAdapter } from "../src/adapter.js";
 import type { PluginConfig, RemoteBoxConfig } from "../src/config.js";
@@ -270,6 +271,79 @@ describe("Remote CLI async model discovery & catalog", () => {
       assert.equal(models[2]?.value, "claude-future-6[1m]");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reports probe failures, backs off automatic retries, and discards answers from a previous host", async () => {
+    const ctx = {} as unknown as PluginContext;
+    const bridge = new LoopbackMcpBridge({ ctx });
+    const spawns: Array<{ host: string; fail(stderr: string): void; answer(id: string): void }> = [];
+    const spawnFn: SpawnFn = (_cmd, args) => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let settle!: (v: { exitCode: number | null; signal: string | null }) => void;
+      let input = "";
+      stdin.on("data", (c: Buffer) => (input += c.toString("utf8")));
+      spawns.push({
+        host: args.at(-2) ?? "",
+        fail: (text) => {
+          stderr.write(text);
+          setTimeout(() => settle({ exitCode: 255, signal: null }), 5);
+        },
+        answer: (id) => {
+          const { request_id } = JSON.parse(input) as { request_id: string };
+          const response = { models: [{ value: id, resolvedModel: id, displayName: id }] };
+          stdout.write(
+            `${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id, response } })}\n`,
+          );
+        },
+      });
+      return { stdin, stdout, stderr, done: new Promise((r) => (settle = r)), kill: () => {} };
+    };
+    const adapter = new RemoteClaudeAdapter({
+      ctx,
+      config: BASE_CONFIG,
+      box: REMOTE_BOX,
+      providerId: "remote-claude-remotea",
+      bridge,
+      tunnelPool: new TunnelPool(),
+      spawnFn,
+      modelProbeFirstWaitMs: 0,
+    });
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+    try {
+      const first = adapter.probeModelsAsync(true);
+      spawns[0]!.fail("Connection refused");
+      await first;
+      assert.equal(adapter.statusSnapshot().probeError, "Connection refused");
+
+      await adapter.listModels("remote-claude-remotea");
+      assert.equal(spawns.length, 1, "opening the picker must not retry right after a failure");
+
+      const manual = adapter.probeModelsAsync(true);
+      assert.equal(spawns.length, 2, "a manual probe always runs");
+      await tick();
+      adapter.updateRuntime(BASE_CONFIG, { ...REMOTE_BOX, host: "alice@remote-b" });
+      assert.equal(spawns[2]?.host, "alice@remote-b");
+      spawns[1]!.answer("claude-old-host-1");
+      await manual;
+      await tick();
+      assert.equal(adapter.statusSnapshot().probedCount, 0);
+      spawns[2]!.answer("claude-new-host-1");
+      await tick();
+      const status = adapter.statusSnapshot();
+      assert.deepEqual(status.listedModels.map((m) => m.id), ["claude-new-host-1"]);
+      assert.equal(status.probeError, undefined);
+
+      // A newer version must not borrow the name of an older one that shares its prefix
+      const newer = await adapter.resolveModel("remote-claude-remotea", "claude-opus-5-9");
+      assert.equal(newer.name, "claude-opus-5-9");
+      const dated = await adapter.resolveModel("remote-claude-remotea", "claude-opus-5-5-20261101");
+      assert.equal(dated.name, "Claude Opus 5.5");
+    } finally {
+      adapter.dispose();
+      await bridge.close();
     }
   });
 

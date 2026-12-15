@@ -99,6 +99,8 @@ export interface OptionalServices {
   tools: DshToolsRegistry;
   dshRemote: DshRemoteService;
   permissionPresets: DshPermissionPresetsService;
+  /** Owner of the effective per-session sandbox mode, also when no named preset matches. */
+  sandboxPolicy: { resolve(request: { session?: DshSession }): { readonly mode?: string } };
   webServer: DshWebServer;
 }
 

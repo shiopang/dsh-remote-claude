@@ -45,6 +45,8 @@ window.__ModuleLoader__.load({
         saveFailed: "保存失败：",
         probed: "模型列表探测完成",
         probeFailed: "探测失败：",
+        probeFailedFor: (name, reason) => `${name}：${reason}`,
+        boxUnavailable: (reason) => `未加载：${reason}`,
         modelsCardTitle: "模型列表与探测",
         simplifyTitle: "简化模型列表（每族仅保留最新型号）",
         simplifyDesc:
@@ -114,6 +116,8 @@ window.__ModuleLoader__.load({
         saveFailed: "Save failed: ",
         probed: "Model probe completed",
         probeFailed: "Probe failed: ",
+        probeFailedFor: (name, reason) => `${name}: ${reason}`,
+        boxUnavailable: (reason) => `Not loaded: ${reason}`,
         modelsCardTitle: "Model Catalog & Discovery",
         simplifyTitle: "Simplify model list (latest version per family only)",
         simplifyDesc:
@@ -729,6 +733,35 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /**
+     * Whole-number field that lets the user type freely: intermediate text such as "" or "1" stays in a
+     * local draft, valid values are reported at once, and the text is normalized when focus leaves.
+     */
+    function NumberField({ value, min, max, style, onCommit }) {
+      const [draft, setDraft] = useState(null);
+      const parse = (text) => (/^\d+$/.test(text.trim()) ? Number(text) : NaN);
+      return h("input", {
+        type: "number",
+        min,
+        max,
+        step: 1,
+        value: draft === null ? String(value) : draft,
+        style,
+        onChange: (e) => {
+          const text = e.target.value;
+          setDraft(text);
+          const n = parse(text);
+          if (n >= min && n <= max) onCommit(n);
+        },
+        onBlur: () => {
+          if (draft === null) return;
+          const n = parse(draft);
+          if (!Number.isNaN(n)) onCommit(Math.max(min, Math.min(max, n)));
+          setDraft(null);
+        },
+      });
+    }
+
     function RemoteClaudeSettings() {
       const t = isZh() ? COPY.zh : COPY.en;
       const [loading, setLoading] = useState(true);
@@ -806,20 +839,24 @@ window.__ModuleLoader__.load({
         void load();
       }, [load]);
 
-      const persist = async (nextConfig, nextBoxes) => {
+      /**
+       * Save only the given settings. Unsaved edits elsewhere on the page are neither sent nor lost, and
+       * the page shows a switch as changed only after the server accepted it. Resolves to success.
+       */
+      const persist = async (patch) => {
         setSaving(true);
         setNotice(null);
         try {
-          const payload = {
-            ...nextConfig,
-            boxes: nextBoxes.map((b) => ({
+          const payload = { ...patch };
+          if (patch.boxes) {
+            payload.boxes = patch.boxes.map((b) => ({
               name: b.name,
               host: b.host,
               bridge: b.bridge,
               command: b.command || "",
               models: b.models || [],
-            })),
-          };
+            }));
+          }
           const data = await readJson(
             await fetch(`${API_BASE}/settings`, {
               method: "PUT",
@@ -827,11 +864,18 @@ window.__ModuleLoader__.load({
               body: JSON.stringify(payload),
             }),
           );
-          setConfig(data.config);
+          const savedKeys = Object.keys(patch).filter((k) => k in data.config);
+          setConfig((prev) => {
+            const next = { ...prev };
+            for (const k of savedKeys) next[k] = data.config[k];
+            return next;
+          });
           setBoxes(data.boxes || []);
           setNotice({ kind: "ok", text: t.saved });
+          return true;
         } catch (err) {
           setNotice({ kind: "err", text: t.saveFailed + (err?.message || String(err)) });
+          return false;
         } finally {
           setSaving(false);
         }
@@ -848,9 +892,20 @@ window.__ModuleLoader__.load({
               body: JSON.stringify(providerId ? { providerId } : {}),
             }),
           );
-          setConfig(data.config);
-          setBoxes(data.boxes || []);
-          setNotice({ kind: "ok", text: t.probed });
+          const nextBoxes = data.boxes || [];
+          setBoxes(nextBoxes);
+          const failed = nextBoxes.filter(
+            (b) => b.probeError && (!providerId || b.providerId === providerId),
+          );
+          setNotice(
+            failed.length > 0
+              ? {
+                  kind: "err",
+                  text:
+                    t.probeFailed + failed.map((b) => t.probeFailedFor(b.name, b.probeError)).join("; "),
+                }
+              : { kind: "ok", text: t.probed },
+          );
         } catch (err) {
           setNotice({ kind: "err", text: t.probeFailed + (err?.message || String(err)) });
         } finally {
@@ -862,7 +917,7 @@ window.__ModuleLoader__.load({
         return h("div", { style: S.root }, h("p", { style: S.desc }, t.loading));
       }
 
-      const addBox = () => {
+      const addBox = async () => {
         const name = newName.trim();
         const host = newHost.trim();
         if (!name || !host) return;
@@ -870,10 +925,12 @@ window.__ModuleLoader__.load({
           ...boxes,
           { name, host, bridge: newBridge, command: "", models: [], listedModels: [], allModelsCount: 0, probedCount: 0 },
         ];
-        setNewName("");
-        setNewHost("");
-        setNewBridge(true);
-        void persist(config, nextBoxes);
+        // Keep the typed values when the server rejects them.
+        if (await persist({ boxes: nextBoxes })) {
+          setNewName("");
+          setNewHost("");
+          setNewBridge(true);
+        }
       };
 
       return h(
@@ -920,11 +977,8 @@ window.__ModuleLoader__.load({
             h("input", {
               type: "checkbox",
               checked: Boolean(config.simplifyModels),
-              onChange: (e) => {
-                const next = { ...config, simplifyModels: Boolean(e.target.checked) };
-                setConfig(next);
-                void persist(next, boxes);
-              },
+              disabled: saving,
+              onChange: (e) => void persist({ simplifyModels: Boolean(e.target.checked) }),
             }),
           ),
         ),
@@ -948,6 +1002,13 @@ window.__ModuleLoader__.load({
                       "div",
                       { style: S.col },
                       h("span", { style: S.label }, `${b.name}  (${b.host})`),
+                      b.mountError || b.probeError
+                        ? h(
+                            "span",
+                            { style: { ...S.desc, color: "#f59e0b", opacity: 1 } },
+                            b.mountError ? t.boxUnavailable(b.mountError) : t.probeFailed + b.probeError,
+                          )
+                        : null,
                       h(
                         "span",
                         { style: S.desc },
@@ -966,12 +1027,12 @@ window.__ModuleLoader__.load({
                         {
                           type: "button",
                           style: S.btn,
+                          disabled: saving,
                           onClick: () => {
                             const nextBoxes = boxes.map((item, i) =>
                               i === idx ? { ...item, bridge: !item.bridge } : item,
                             );
-                            setBoxes(nextBoxes);
-                            void persist(config, nextBoxes);
+                            void persist({ boxes: nextBoxes });
                           },
                         },
                         b.bridge ? t.bridgeOn : t.bridgeOff,
@@ -1005,10 +1066,10 @@ window.__ModuleLoader__.load({
                         {
                           type: "button",
                           style: S.btn,
+                          disabled: saving,
                           onClick: () => {
                             const nextBoxes = boxes.filter((_, i) => i !== idx);
-                            setBoxes(nextBoxes);
-                            void persist(config, nextBoxes);
+                            void persist({ boxes: nextBoxes });
                           },
                         },
                         t.remove,
@@ -1070,7 +1131,7 @@ window.__ModuleLoader__.load({
                   type: "button",
                   style: S.btn,
                   disabled: saving || !newName.trim() || !newHost.trim(),
-                  onClick: addBox,
+                  onClick: () => void addBox(),
                 },
                 t.addBtn,
               ),
@@ -1148,45 +1209,36 @@ window.__ModuleLoader__.load({
             "div",
             { style: S.row },
             h("span", { style: S.label }, t.maxProcLabel),
-            h("input", {
-              type: "number",
+            h(NumberField, {
               min: 1,
-              max: 16,
+              max: 64,
               value: config.maxProcesses,
               style: { ...S.input, width: "90px", minWidth: "90px" },
-              onChange: (e) => setConfig({ ...config, maxProcesses: Number(e.target.value) || 1 }),
+              onCommit: (n) => setConfig((prev) => ({ ...prev, maxProcesses: n })),
             }),
           ),
           h(
             "div",
             { style: S.row },
             h("span", { style: S.label }, t.idleTimeoutLabel),
-            h("input", {
-              type: "number",
-              min: 10,
-              max: 7200,
+            h(NumberField, {
+              min: 5,
+              max: 86_400,
               value: Math.round((config.idleTimeoutMs || 1_800_000) / 1000),
               style: { ...S.input, width: "110px", minWidth: "110px" },
-              onChange: (e) => {
-                const secs = Math.max(10, Math.min(7200, Math.round(Number(e.target.value) || 10)));
-                setConfig({ ...config, idleTimeoutMs: secs * 1000 });
-              },
+              onCommit: (secs) => setConfig((prev) => ({ ...prev, idleTimeoutMs: secs * 1000 })),
             }),
           ),
           h(
             "div",
             { style: S.row },
             h("span", { style: S.label }, t.processIdleLabel),
-            h("input", {
-              type: "number",
+            h(NumberField, {
               min: 10,
-              max: 7200,
+              max: 86_400,
               value: Math.round((config.processIdleMs || 1_800_000) / 1000),
               style: { ...S.input, width: "110px", minWidth: "110px" },
-              onChange: (e) => {
-                const secs = Math.max(10, Math.min(7200, Math.round(Number(e.target.value) || 10)));
-                setConfig({ ...config, processIdleMs: secs * 1000 });
-              },
+              onCommit: (secs) => setConfig((prev) => ({ ...prev, processIdleMs: secs * 1000 })),
             }),
           ),
           h(
@@ -1208,7 +1260,7 @@ window.__ModuleLoader__.load({
                 type: "button",
                 style: S.btnPrimary,
                 disabled: saving,
-                onClick: () => void persist(config, boxes),
+                onClick: () => void persist(config),
               },
               saving ? t.saving : t.saveBtn,
             ),

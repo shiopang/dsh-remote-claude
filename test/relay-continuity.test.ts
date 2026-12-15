@@ -41,6 +41,7 @@ async function withHarness(
     adapter: RemoteClaudeAdapter;
     procs: Array<FakeProc>;
     agent: { status: "idle" | "running" };
+    ctx: Record<string, any>;
     turn(messages: Array<unknown>, signal?: AbortSignal): Promise<Array<StreamChunk>>;
     /** Run one step that ends with a single parked tool call. */
     park(signal?: AbortSignal): Promise<{ callId: string; relayed: Promise<RelayResult> }>;
@@ -130,7 +131,7 @@ async function withHarness(
   };
 
   try {
-    await run({ adapter, procs, agent, turn, park });
+    await run({ adapter, procs, agent, ctx: ctx as unknown as Record<string, any>, turn, park });
   } finally {
     adapter.dispose();
     await bridge.close();
@@ -143,6 +144,84 @@ const toolResult = (callId: string, text: string) =>
     content: [{ type: "text", text }],
     isError: false,
   });
+
+const assistant = (text: string, provider: string) => ({
+  role: "assistant" as const,
+  content: [{ type: "text" as const, text }],
+  source: { kind: "model", provider, model: "m" },
+});
+
+const BOX = { name: "x", host: "user@remote-a", bridge: true, command: "", oauthToken: "", models: ["m"] };
+
+describe("session continuity across models and settings", () => {
+  it("sends turns answered by another provider, once, and never its own", () =>
+    withHarness(async ({ procs, turn }) => {
+      const own = [user("Q1"), assistant("OWN_A1", "remote-claude-x")];
+      const send = async (messages: Array<unknown>) => {
+        const before = procs[0]?.stdin.length ?? 0;
+        const t = turn(messages);
+        await tick();
+        procs[0]!.emit(RESULT);
+        await t;
+        return procs[0]!.stdin.slice(before);
+      };
+      await send([user("Q1")]);
+
+      const plain = await send([...own, user("Q2")]);
+      assert.equal(plain.includes("conversation_history"), false);
+
+      const mixed = [...own, user("OTHER_Q"), assistant("OTHER_A", "deepseek"), user("Q3")];
+      const back = await send(mixed);
+      assert.ok(back.includes("OTHER_Q") && back.includes("OTHER_A") && back.includes("Q3"));
+      assert.equal(back.includes("OWN_A1"), false, "own turns are already in the remote transcript");
+
+      const later = await send([...mixed, assistant("OWN_A3", "remote-claude-x"), user("Q4")]);
+      assert.equal(later.includes("OTHER_A"), false);
+      assert.equal(procs.length, 1);
+    }));
+
+  it("starts a new process after the host, command, or token changes", () =>
+    withHarness(async ({ adapter, procs, turn }) => {
+      const go = async () => {
+        const t = turn([user("hi")]);
+        await tick();
+        // Model probes also spawn; a conversation process is the one that received the prompt.
+        const talk = procs.filter((p) => p.stdin.includes('"hi"'));
+        talk.at(-1)!.emit(RESULT);
+        await t;
+        return talk.length;
+      };
+      assert.equal(await go(), 1);
+      assert.equal(await go(), 1);
+      adapter.updateRuntime({ ...CONFIG, command: "/opt/claude" }, BOX);
+      assert.equal(await go(), 2);
+      adapter.updateRuntime({ ...CONFIG, command: "/opt/claude" }, { ...BOX, oauthToken: "t" });
+      assert.equal(await go(), 3);
+      adapter.updateRuntime({ ...CONFIG, command: "/opt/claude" }, { ...BOX, oauthToken: "t", host: "u@b" });
+      assert.equal(await go(), 4);
+      assert.equal(await go(), 4);
+    }));
+
+  it("uses the real sandbox mode for custom permissions on bridged routes only", () =>
+    withHarness(async ({ adapter, procs, ctx, turn }) => {
+      ctx.permissionPresets.current = () => "custom";
+      ctx.sandboxPolicy = { resolve: () => ({ mode: "workspace-write" }) };
+      const modeOf = async () => {
+        const t = turn([user("hi")]);
+        await tick();
+        const proc = procs.filter((p) => p.stdin.includes('"hi"')).at(-1)!;
+        proc.emit(RESULT);
+        await t;
+        return adapter.permissionModeForSession("session-continuity");
+      };
+      assert.equal(await modeOf(), "acceptEdits");
+      ctx.sandboxPolicy = { resolve: () => ({ mode: "read-only" }) };
+      assert.equal(await modeOf(), "plan");
+      ctx.sandboxPolicy = { resolve: () => ({ mode: "danger-full-access" }) };
+      adapter.updateRuntime(CONFIG, { ...BOX, bridge: false });
+      assert.equal(await modeOf(), "plan", "remote native tools bypass DSH approvals");
+    }));
+});
 
 describe("tool relay continuity", () => {
   it("delivers the tool result AND a user message inserted after it without restarting Claude", () =>

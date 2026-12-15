@@ -328,7 +328,9 @@ export function applySettingsPatch(
       if (!box) {
         return {
           ok: false,
-          error: "Each box requires a valid name (1-40 chars) and safe SSH host (no spaces or leading '-')",
+          error: `Each box requires a valid name (1-40 chars) and safe SSH host (no spaces or leading '-')${
+            isObject(raw) && typeof raw.name === "string" ? `: "${raw.name.slice(0, 60)}"` : ""
+          }`,
         };
       }
       const pid = boxProviderId(box.name);
@@ -358,6 +360,10 @@ export interface BoxStatusSnapshot {
   probing: boolean;
   listedModels: Array<{ id: string; name: string; contextWindow: number }>;
   allModelsCount: number;
+  /** Why the last model probe failed; absent after a success. */
+  probeError?: string;
+  /** Why a configured box is not available as a provider. */
+  mountError?: string;
 }
 
 export interface SettingsRouteHost {

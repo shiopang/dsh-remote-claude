@@ -234,6 +234,12 @@ describe("LoopbackMcpBridge security, Route A/C filtering & plan gate", () => {
     assert.equal(planRefusesTool("rw_exec", "plan"), true);
     assert.equal(planRefusesTool("rw_download", "plan"), true);
     assert.equal(planRefusesTool("rw_write_file", "acceptEdits"), false);
+    for (const t of ["ask_user_question", "exit_plan_mode", "todo_write", "skill"]) {
+      assert.equal(planRefusesTool(t, "plan"), false, `${t} is part of planning`);
+    }
+    for (const t of ["subagent", "plugin_manager", "some_future_tool"]) {
+      assert.equal(planRefusesTool(t, "plan"), true);
+    }
 
     // Live RPC check in plan mode
     sessionTools.set("sess-plan", [makeTool("read"), makeTool("write")]);

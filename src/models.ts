@@ -55,6 +55,8 @@ export const MODEL_PROBE_ARGS: ReadonlyArray<string> = [
 ];
 
 export const MODEL_PROBE_TTL_MS = 10 * 60 * 1000;
+/** Do not probe an unreachable host again on every picker open; a manual probe ignores this. */
+export const MODEL_PROBE_RETRY_MS = 60_000;
 export const MODEL_PROBE_TIMEOUT_MS = 15_000;
 export const MODEL_PROBE_FIRST_WAIT_MS = 2_000;
 
@@ -112,7 +114,7 @@ function stripVariant(id: string): string {
   return id.replace(/\[[^\]]+\]$/, "").replace(/-\d{8}$/, "");
 }
 
-function matchKnownModel(
+export function matchKnownModel(
   modelId: string,
   fallback: ReadonlyArray<CatalogModelEntry>,
 ): CatalogModelEntry | undefined {
@@ -331,6 +333,8 @@ export interface ProbeRemoteModelsOptions {
   spawnFn?: SpawnFn;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Receives a short reason when the probe fails for any cause other than `signal`. */
+  onFailure?: (reason: string) => void;
 }
 
 /**
@@ -359,7 +363,8 @@ export async function probeRemoteCliModels(
 
   try {
     child = spawnImpl(inv.command, inv.args, { cwd: process.cwd() });
-  } catch {
+  } catch (err) {
+    opts.onFailure?.(err instanceof Error ? err.message : String(err));
     return [];
   }
 
@@ -374,10 +379,14 @@ export async function probeRemoteCliModels(
   return new Promise<Array<ProbedCliModel>>((resolve) => {
     let settled = false;
     let remainder = "";
+    let stderrTail = "";
 
-    const finish = (models: Array<ProbedCliModel>) => {
+    const finish = (models: Array<ProbedCliModel>, failure?: string) => {
       if (settled) return;
       settled = true;
+      if (models.length === 0 && failure) {
+        opts.onFailure?.(failure);
+      }
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
       try {
@@ -391,7 +400,10 @@ export async function probeRemoteCliModels(
     const onAbort = () => finish([]);
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const timer = setTimeout(() => finish([]), timeoutMs);
+    const timer = setTimeout(
+      () => finish([], stderrTail.trim() || `no answer within ${timeoutMs} ms`),
+      timeoutMs,
+    );
     timer.unref?.();
 
     const inspectLine = (line: string) => {
@@ -408,9 +420,14 @@ export async function probeRemoteCliModels(
           return;
         }
         if (resp.subtype === "success") {
-          finish(decodeCliModels(resp.response));
+          finish(decodeCliModels(resp.response), "the remote Claude Code returned no models");
         } else {
-          finish([]);
+          finish(
+            [],
+            typeof resp.error === "string" && resp.error
+              ? resp.error
+              : "the remote Claude Code rejected the model query",
+          );
         }
       } catch {
         // Ignore non-JSON lines (MOTD, banners, etc.).
@@ -431,14 +448,22 @@ export async function probeRemoteCliModels(
       }
     });
 
-    // Drain stderr so the child never blocks on a full pipe.
-    child.stderr.resume();
+    // Drain stderr so the child never blocks on a full pipe; keep the end for the failure reason.
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-300);
+    });
 
-    void child.done.then(() => {
+    void child.done.then(({ exitCode, spawnError }) => {
       if (remainder.trim()) {
         inspectLine(remainder.trim());
       }
-      finish([]);
+      finish(
+        [],
+        spawnError
+          ? `could not start ssh: ${spawnError}`
+          : stderrTail.trim() || `the connection closed before answering (code ${String(exitCode)})`,
+      );
     });
 
     try {
@@ -452,8 +477,8 @@ export async function probeRemoteCliModels(
           request: { subtype: "list_models" },
         })}\n`,
       );
-    } catch {
-      finish([]);
+    } catch (err) {
+      finish([], err instanceof Error ? err.message : String(err));
     }
   });
 }
