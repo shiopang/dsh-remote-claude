@@ -64,12 +64,14 @@ import {
 import type { BoxStatusSnapshot, SettingsStoreOptions } from "./settings-store.js";
 import {
   emitRelayToolCall,
+  explainAuthFailure,
   isSessionAlreadyInUseResult,
   isSessionAlreadyInUseText,
   isStaleResumeResult,
   isStaleResumeText,
   StreamTranslator,
 } from "./translator.js";
+import { HostStartupGate, isAuthenticatedFrame } from "./startup-gate.js";
 import { isForwardFailureStderr, TunnelPool } from "./tunnel.js";
 import { UsageTracker } from "./usage.js";
 import type { UsageBoxTarget } from "./usage.js";
@@ -81,6 +83,12 @@ export { Config, BUILTIN_MODELS };
 const MAX_TUNNEL_RETRIES = 5;
 const RELAY_BATCH_WAIT_MS = 150;
 const ABORT_DRAIN_TIMEOUT_MS = 2_500;
+/**
+ * How long a remote Claude startup may hold the per-host gate without proving it is authenticated.
+ * Long enough for SSH connect + OAuth refresh, short enough that a wedged startup never blocks
+ * every other session on the same host.
+ */
+const STARTUP_GATE_TIMEOUT_MS = 20_000;
 
 /** Extract plain text from DSH message content blocks. */
 function blocksToText(content: ReadonlyArray<ContentBlock>): string {
@@ -345,6 +353,11 @@ export class RemoteClaudeAdapter extends LlmAdapter {
   private readonly onWireFrame?: (frame: unknown) => void;
 
   private readonly processes = new Map<string, RemoteClaudeProcess>();
+  /**
+   * Serializes remote `claude` startups per host so concurrent processes (main turn, title,
+   * compaction, model probe) do not attempt the same OAuth refresh. Unused with an `oauthToken`.
+   */
+  private readonly startupGate = new HostStartupGate();
   private readonly startedSessions: Set<string>;
   private readonly sessionModes = new Map<string, string>();
   private readonly sessionRoutes = new Map<string, BridgeRoute>();
@@ -390,6 +403,29 @@ export class RemoteClaudeAdapter extends LlmAdapter {
 
   private startedKey(dshSessionId: string): string {
     return `${this.box.host}\0${dshSessionId}`;
+  }
+
+  /** Take the per-host startup gate and arm its safety timeout; returns an idempotent release. */
+  private async holdStartupGate(host: string): Promise<() => void> {
+    if (this.box.oauthToken) {
+      return () => {};
+    }
+    const releaseGate = this.startupGate.tryAcquire(host) ?? (await this.startupGate.acquire(host));
+    let released = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const release = (): void => {
+      if (released) {
+        return;
+      }
+      released = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      releaseGate();
+    };
+    timer = setTimeout(release, STARTUP_GATE_TIMEOUT_MS);
+    timer.unref?.();
+    return release;
   }
 
   private hasSessionStarted(dshSessionId: string): boolean {
@@ -539,6 +575,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       command: this.remoteCommand,
       oauthToken: this.box.oauthToken || undefined,
       spawnFn: this.spawnFn,
+      startupGate: this.box.oauthToken ? undefined : this.startupGate,
       timeoutMs: this.modelProbeTimeoutMs,
       signal,
       onFailure: recordFailure,
@@ -1023,66 +1060,95 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         const resuming =
           isPersistent && !forceFresh && (forceResume || this.hasSessionStarted(dshSessionId));
 
+        const host = this.box.host;
+        // Serialize remote CLI startup per host so that only one process refreshes the saved login.
+        const releaseStartup = await this.holdStartupGate(host);
+        if (options.signal?.aborted) {
+          // Cancelled while queued: starting (and then killing) a process could interrupt a refresh.
+          releaseStartup();
+          yield {
+            type: "finish",
+            reason: {
+              kind: "aborted",
+              failure: { message: "Turn aborted by user", code: "ABORTED" },
+            },
+          };
+          return;
+        }
+
         let forward: { localPort: number; remotePort: number } | undefined;
         let mcpToken: string | undefined;
         let mcpUrl: string | undefined;
+        let spawned: RemoteClaudeProcess;
 
-        if (decision.useBridge) {
-          const remotePort = this.tunnelPool.allocate(this.box.host);
-          forward = { localPort: this.bridge.port, remotePort };
-          mcpToken = this.bridge.issueToken(dshSessionId, this.box.host, decision.route);
-          mcpUrl = buildTunnelMcpUrl(remotePort, dshSessionId);
+        try {
+          if (decision.useBridge) {
+            const remotePort = this.tunnelPool.allocate(host);
+            forward = { localPort: this.bridge.port, remotePort };
+            mcpToken = this.bridge.issueToken(dshSessionId, host, decision.route);
+            mcpUrl = buildTunnelMcpUrl(remotePort, dshSessionId);
+          }
+
+          const interjectionId = randomUUID();
+          const cliArgs = buildClaudeCliArgs({
+            interjectionId,
+            model: spec.model,
+            effort: spec.effort,
+            permissionMode: spec.mode,
+            session: isPersistent ? { id: dshSessionId, resuming } : undefined,
+            route: decision.route,
+            mcpUrl,
+            owner: decision.owner,
+            extraSystemPrompt: options.system,
+            purpose,
+            onSystemPromptTruncated: (from, to) =>
+              this.log(
+                "warn",
+                `system prompt shortened from ${from} to ${to} characters to fit the Windows command line; later instructions were dropped`,
+              ),
+          });
+
+          const allocatedPort = forward?.remotePort;
+          const issuedToken = mcpToken;
+
+          spawned = new RemoteClaudeProcess({
+            host,
+            command: this.remoteCommand,
+            spec,
+            cliArgs,
+            oauthToken: this.box.oauthToken || undefined,
+            mcpKey: issuedToken,
+            forward,
+            interjectionId,
+            spawnFn: this.spawnFn,
+            onCleanup: () => {
+              if (allocatedPort !== undefined) {
+                this.tunnelPool.release(host, allocatedPort);
+              }
+              if (issuedToken !== undefined) {
+                this.bridge.revokeToken(issuedToken);
+              }
+            },
+            onExit: (p) => {
+              releaseStartup();
+              if (this.processes.get(procKey) === p) {
+                this.processes.delete(procKey);
+              }
+            },
+            onFrame: (frame) => {
+              if (isAuthenticatedFrame(frame)) {
+                releaseStartup();
+              }
+              this.onWireFrame?.(frame);
+            },
+            log: (lvl, msg) => this.log(lvl, msg),
+          });
+        } catch (err) {
+          releaseStartup();
+          throw err;
         }
 
-        const interjectionId = randomUUID();
-        const cliArgs = buildClaudeCliArgs({
-          interjectionId,
-          model: spec.model,
-          effort: spec.effort,
-          permissionMode: spec.mode,
-          session: isPersistent ? { id: dshSessionId, resuming } : undefined,
-          route: decision.route,
-          mcpUrl,
-          owner: decision.owner,
-          extraSystemPrompt: options.system,
-          purpose,
-          onSystemPromptTruncated: (from, to) =>
-            this.log(
-              "warn",
-              `system prompt shortened from ${from} to ${to} characters to fit the Windows command line; later instructions were dropped`,
-            ),
-        });
-
-        const host = this.box.host;
         const allocatedPort = forward?.remotePort;
-        const issuedToken = mcpToken;
-
-        const spawned = new RemoteClaudeProcess({
-          host,
-          command: this.remoteCommand,
-          spec,
-          cliArgs,
-          oauthToken: this.box.oauthToken || undefined,
-          mcpKey: issuedToken,
-          forward,
-          interjectionId,
-          spawnFn: this.spawnFn,
-          onCleanup: () => {
-            if (allocatedPort !== undefined) {
-              this.tunnelPool.release(host, allocatedPort);
-            }
-            if (issuedToken !== undefined) {
-              this.bridge.revokeToken(issuedToken);
-            }
-          },
-          onExit: (p) => {
-            if (this.processes.get(procKey) === p) {
-              this.processes.delete(procKey);
-            }
-          },
-          onFrame: this.onWireFrame,
-          log: (lvl, msg) => this.log(lvl, msg),
-        });
         spawned.resuming = resuming;
         spawnedFreshProcess = !resuming;
         spawnedResumedProcess = resuming;
@@ -1391,7 +1457,20 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         if (isPersistent) {
           this.markSessionStarted(dshSessionId);
         }
-        yield { type: "finish", reason: translator.finishReason ?? { kind: "stop" } };
+        const reason = translator.finishReason ?? { kind: "stop" };
+        yield {
+          type: "finish",
+          reason:
+            reason.kind === "error" && reason.failure.code === "AUTH"
+              ? {
+                  kind: "error",
+                  failure: {
+                    ...reason.failure,
+                    message: explainAuthFailure(reason.failure.message, this.box.host),
+                  },
+                }
+              : reason,
+        };
       } else if (outcome === "aborted" || options.signal?.aborted) {
         yield {
           type: "finish",

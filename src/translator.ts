@@ -96,6 +96,20 @@ export function isSessionAlreadyInUseText(text: string): boolean {
   return /already in use|session id.*exists/i.test(text);
 }
 
+/**
+ * Actionable wording for an `AUTH` failure reported by the remote Claude CLI. The raw CLI text
+ * ("Failed to authenticate: OAuth session expired and could not be refreshed") names neither the
+ * host nor the fix, so an expired remote login was shown as a plain invalid API key.
+ */
+export function explainAuthFailure(detail: string, host: string): string {
+  const cleaned = detail.trim() || "authentication failed";
+  return (
+    `Remote Claude Code on ${host} is not signed in (${cleaned}). ` +
+    `Run \`claude auth login\` on ${host} to sign in again, or run \`claude setup-token\` there and ` +
+    `put the printed token in the box's \`oauthToken\` config value, then retry.`
+  );
+}
+
 /** True when a CLI `result` frame failed because `--session-id` already exists on the remote host. */
 export function isSessionAlreadyInUseResult(frame: ClaudeWireFrame): boolean {
   if (frame.type !== "result") {

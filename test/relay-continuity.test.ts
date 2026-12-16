@@ -74,6 +74,11 @@ async function withHarness(
       killed: false,
       emit: (frame) => stdout.write(`${JSON.stringify(frame)}\n`),
     };
+    // Nobody answers model probes in this harness, and a probe holds the per-host startup gate until
+    // it ends, so let it fail at once instead of stalling later turns.
+    if (proc.script.includes("--no-session-persistence")) {
+      setTimeout(() => settle({ exitCode: 255, signal: null }), 5);
+    }
     stdin.on("data", (c: Buffer) => {
       proc.stdin += c.toString("utf8");
     });

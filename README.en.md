@@ -26,6 +26,7 @@ The plugin automatically chooses a route based on workspace ownership and target
 3. **Clean `-R` tunnel lifecycle**: Forces `-o ControlMaster=no -o ControlPath=none -o ControlPersist=no -o ExitOnForwardFailure=yes` ahead of `--` so remote listeners close immediately on exit, and cools down/retries port conflicts up to 5 times while preserving `--resume`.
 4. **Write serialization & Plan-mode safety**: Uses an explicit 8-tool read-only allowlist for remote `rw_*` tools to govern `readOnlyHint` and plan/read-only mode gating, preventing concurrent write races. In plan mode, local tools are limited to read-only ones plus those that leave the workspace untouched (questions, todos, skills, leaving plan mode).
 5. **Startup async model discovery & simplified picker**: Asynchronously queries each remote CLI via read-only `list_models` on startup and refreshes the picker live; `simplifyModels` (enabled by default) keeps only the latest version per model family in the chat picker while still resolving older pinned models for existing sessions.
+6. **Remote login refreshes are not interrupted**: Model probes are skipped when the remote login has expired or expires within 10 minutes, and remote Claude processes on one host start one at a time, each waiting (up to 20 seconds) until the previous one got an API response. Hosts with an `oauthToken` never refresh and do not queue. See [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -65,7 +66,51 @@ You can also declare initial settings in `~/.dsh/profiles/desktop/cordis.patch.y
       - name: dev-server       # Picker display name -> remote-claude-dev-server
         host: user@<host>      # SSH target or ~/.ssh/config alias
         bridge: true           # Default true; set false on untrusted hosts
+        # command: ''          # Optional: override the claude path on this host
+        # oauthToken: ''       # Optional: leave empty to use the host's own ~/.claude login
+        # models: []           # Optional: custom model IDs (empty = probe automatically)
 ```
+
+---
+
+## Troubleshooting
+
+### A new session fails with "invalid API key" / `AUTH`
+
+**Claude Code on the remote host has no valid login**; this is unrelated to DSH API keys. On the remote host:
+
+```bash
+claude auth status
+claude auth login     # sign in again
+```
+
+**Cause**: The access token from `claude auth login` lasts about 8 hours and Claude Code refreshes it automatically. When a refresh is rejected, Claude Code clears the tokens in `~/.claude/.credentials.json`, and every turn fails with AUTH until you sign in again.
+
+**Changed in 0.3.5**: Testing with Claude Code 2.1.346 showed that a model probe also triggers the refresh, and that the CLI returns the model list before the refresh finishes. Versions up to 0.3.4 ended the probe as soon as the list arrived, which could interrupt the refresh and lose the new tokens. Probes are now skipped when the login is about to expire, leaving the refresh to a normal turn. If **Probe latest models now** reports `model probe skipped`, send a message first and probe again.
+
+**What the plugin cannot prevent**: the remote network or proxy dropping during a refresh, an exit IP in a region Claude does not support, cancelling a turn or quitting DSH mid-refresh, and a separately started `claude` on the remote host refreshing at the same time.
+
+### Is `oauthToken` required?
+
+No. Use either option:
+
+| | Empty (default) | Long-lived token |
+|---|---|---|
+| Login used | The remote host's `~/.claude` | A token from `claude setup-token` |
+| Automatic refresh | Required; can hit the problem above | Not needed |
+| Trade-off | Sign in again if the login is lost | Stored in plain text on this machine; replace it when it expires |
+
+A long-lived token is recommended if the login keeps getting lost:
+
+1. Run `ssh -t user@<host> claude setup-token` in a local terminal, authorize, and copy the token.
+2. Set it as `oauthToken` for that box in `~/.dsh/profiles/desktop/cordis.patch.yml`, aligned with `bridge`. The token must be one unbroken line.
+3. Fully quit and restart DSH Desktop.
+
+Notes:
+
+- Once you save from the Settings page, `~/.dsh/remote-claude/settings.json` contains the token and **takes precedence over** `cordis.patch.yml`; change the token there.
+- Never commit or share a file containing the token. If it leaks, revoke it in your Claude account.
+- To return to the remote login, delete `oauthToken` (from both files) and restart DSH.
 
 ---
 

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { defaultSpawnFn } from "./process.js";
 import type { SpawnFn, SpawnedChild } from "./process.js";
+import type { HostStartupGate } from "./startup-gate.js";
 import { buildSshInvocation } from "./tunnel.js";
 
 export interface CatalogModelEntry {
@@ -55,6 +56,25 @@ export const MODEL_PROBE_ARGS: ReadonlyArray<string> = [
 ];
 
 export const MODEL_PROBE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Remote `sh` wrapper that refuses to start the probe when the saved login is expired or expires
+ * within 10 minutes.
+ *
+ * Starting the CLI with an expired login makes it refresh OAuth in the background, and `list_models`
+ * is answered before that refresh ends. Ending the probe then (by signal or by closing stdin) drops
+ * the rotated tokens before they are saved, which can sign the host out. Refreshing is therefore
+ * left to conversation turns, which outlive it. Only the `claudeAiOauth` entry is inspected: the file
+ * may also hold MCP logins with their own `expiresAt`. An unreadable or unknown layout runs the probe.
+ */
+export const PROBE_LOGIN_GUARD =
+  'f="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"; ' +
+  'if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && [ -r "$f" ]; then ' +
+  "e=$(tr -d '\\r\\n' < \"$f\" | sed -n 's/.*\"claudeAiOauth\"[^}]*\"expiresAt\"[ ]*:[ ]*\\([0-9]\\{10\\}\\)[0-9]\\{3\\}.*/\\1/p'); " +
+  'if [ -n "$e" ] && [ "$e" -le "$(($(date +%s) + 600))" ]; then ' +
+  'echo "model probe skipped: the Claude login on this host is due for a refresh; send a message first, then probe again" >&2; ' +
+  "exit 75; fi; fi; " +
+  'exec "$@"';
 /** Do not probe an unreachable host again on every picker open; a manual probe ignores this. */
 export const MODEL_PROBE_RETRY_MS = 60_000;
 export const MODEL_PROBE_TIMEOUT_MS = 15_000;
@@ -333,6 +353,8 @@ export interface ProbeRemoteModelsOptions {
   spawnFn?: SpawnFn;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Shared per-host startup gate, held until the probe ends. Omit it when no refresh can happen. */
+  startupGate?: HostStartupGate;
   /** Receives a short reason when the probe fails for any cause other than `signal`. */
   onFailure?: (reason: string) => void;
 }
@@ -342,7 +364,8 @@ export interface ProbeRemoteModelsOptions {
  * via `control_request { subtype: "list_models" }`.
  *
  * Uses no `-R` tunnel, sends no user prompt (zero API spend), kills the probe process immediately
- * once answered or timed out, and never throws (returns `[]` on failure).
+ * once answered or timed out, and never throws (returns `[]` on failure). `PROBE_LOGIN_GUARD` keeps
+ * that kill from interrupting an OAuth refresh.
  */
 export async function probeRemoteCliModels(
   opts: ProbeRemoteModelsOptions,
@@ -353,17 +376,27 @@ export async function probeRemoteCliModels(
 
   const inv = buildSshInvocation({
     host: opts.host,
-    command: opts.command,
-    args: MODEL_PROBE_ARGS,
+    command: "sh",
+    args: ["-c", PROBE_LOGIN_GUARD, "sh", opts.command, ...MODEL_PROBE_ARGS],
     credentials: opts.oauthToken ? { oauthToken: opts.oauthToken } : undefined,
   });
 
   const spawnImpl = opts.spawnFn ?? defaultSpawnFn;
   let child: SpawnedChild | undefined;
+  let releaseStartup: (() => void) | undefined;
 
   try {
+    if (opts.startupGate) {
+      releaseStartup =
+        opts.startupGate.tryAcquire(opts.host) ?? (await opts.startupGate.acquire(opts.host));
+      if (opts.signal?.aborted) {
+        releaseStartup();
+        return [];
+      }
+    }
     child = spawnImpl(inv.command, inv.args, { cwd: process.cwd() });
   } catch (err) {
+    releaseStartup?.();
     opts.onFailure?.(err instanceof Error ? err.message : String(err));
     return [];
   }
@@ -384,6 +417,8 @@ export async function probeRemoteCliModels(
     const finish = (models: Array<ProbedCliModel>, failure?: string) => {
       if (settled) return;
       settled = true;
+      releaseStartup?.();
+      releaseStartup = undefined;
       if (models.length === 0 && failure) {
         opts.onFailure?.(failure);
       }
