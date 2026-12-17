@@ -96,6 +96,70 @@ export function isSessionAlreadyInUseText(text: string): boolean {
   return /already in use|session id.*exists/i.test(text);
 }
 
+/** Match stderr/error text indicating the remote Claude CLI rejected `--fork-session` flags. */
+export function isForkUnsupportedText(text: string): boolean {
+  return /unknown option.*fork-session|unrecognized.*fork-session|fork-session.*cannot be used|cannot be used.*fork-session/i.test(
+    text,
+  );
+}
+
+/** True when a CLI `result` frame failed because `--fork-session` is unsupported by this CLI build. */
+export function isForkUnsupportedResult(frame: ClaudeWireFrame): boolean {
+  if (frame.type !== "result") {
+    return false;
+  }
+  const r = frame as ClaudeResultFrame;
+  if (!r.is_error) {
+    return false;
+  }
+  return isForkUnsupportedText(JSON.stringify(r.errors ?? r.result ?? ""));
+}
+
+/** Parsed metadata from a remote Claude Code `compact_boundary` wire frame. */
+export interface CompactBoundaryInfo {
+  readonly trigger?: string;
+  readonly preTokens?: number;
+  readonly postTokens?: number;
+}
+
+function asPositiveNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+}
+
+/**
+ * Parse a remote Claude Code compaction boundary frame emitted on `stream-json` stdout.
+ * Returns `undefined` for any other frame.
+ */
+export function parseCompactBoundaryFrame(frame: unknown): CompactBoundaryInfo | undefined {
+  if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+    return undefined;
+  }
+  const rec = frame as Record<string, unknown>;
+  const isCompact =
+    (rec.type === "system" && rec.subtype === "compact_boundary") ||
+    rec.type === "compact_boundary";
+  if (!isCompact) {
+    return undefined;
+  }
+  const metaRaw =
+    (rec.compact_metadata && typeof rec.compact_metadata === "object"
+      ? rec.compact_metadata
+      : undefined) ??
+    (rec.compactMetadata && typeof rec.compactMetadata === "object"
+      ? rec.compactMetadata
+      : undefined) ??
+    rec;
+  const meta = metaRaw as Record<string, unknown>;
+  const trigger = typeof meta.trigger === "string" && meta.trigger.trim() ? meta.trigger.trim() : undefined;
+  const preTokens = asPositiveNum(meta.pre_tokens ?? meta.preTokens);
+  const postTokens = asPositiveNum(meta.post_tokens ?? meta.postTokens);
+  return {
+    ...(trigger ? { trigger } : {}),
+    ...(preTokens !== undefined ? { preTokens } : {}),
+    ...(postTokens !== undefined ? { postTokens } : {}),
+  };
+}
+
 /**
  * Actionable wording for an `AUTH` failure reported by the remote Claude CLI. The raw CLI text
  * ("Failed to authenticate: OAuth session expired and could not be refreshed") names neither the

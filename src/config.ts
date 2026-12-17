@@ -29,6 +29,10 @@ export interface PluginConfig {
   processIdleMs: number;
   maxProcesses: number;
   debug: boolean;
+  /** Optional remote Claude `--autocompact` setting (`""` = CLI default, `"auto"`, or integer tokens >= 100000). */
+  autocompact?: string;
+  /** Hard character budget for `<conversation_history>` text replay fallback (default 100000). */
+  maxReplayChars?: number;
   boxes: Array<RemoteBoxConfig>;
 }
 
@@ -37,6 +41,43 @@ export const MIN_IDLE_TIMEOUT_MS = 5_000;
 export const MIN_PROCESS_IDLE_MS = 10_000;
 /** Largest delay Node timers accept. */
 export const MAX_TIMER_MS = 2_147_483_647;
+/** Minimum token threshold accepted by Claude Code CLI `--autocompact`. */
+export const MIN_AUTOCOMPACT_TOKENS = 100_000;
+export const MIN_MAX_REPLAY_CHARS = 4_000;
+export const MAX_MAX_REPLAY_CHARS = 500_000;
+
+/**
+ * Normalize an optional `--autocompact` setting (`""` = unset, `"auto"`, or integer >= 100000;
+ * shorthand like `"150k"` is normalized to `"150000"`). Returns `undefined` when invalid.
+ */
+export function normalizeAutocompact(value: unknown): string | undefined {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < MIN_AUTOCOMPACT_TOKENS) {
+      return undefined;
+    }
+    return String(value);
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed === "auto") {
+    return "auto";
+  }
+  const kMatch = /^(\d+)k$/.exec(trimmed);
+  const tokens = kMatch?.[1]
+    ? Number.parseInt(kMatch[1], 10) * 1_000
+    : /^\d+$/.test(trimmed)
+      ? Number.parseInt(trimmed, 10)
+      : Number.NaN;
+  if (!Number.isSafeInteger(tokens) || tokens < MIN_AUTOCOMPACT_TOKENS) {
+    return undefined;
+  }
+  return String(tokens);
+}
 
 const RemoteBoxSchema = z.object({
   name: z
@@ -118,6 +159,21 @@ export const Config: z<PluginConfig> = z.object({
     .boolean()
     .default(false)
     .description("Emit sanitized diagnostic logs (never logs tokens or keys)"),
+  autocompact: z
+    .string()
+    .default("")
+    .description(
+      "Optional remote Claude Code --autocompact window size ('auto', or integer tokens >= 100000 such as '150000'; empty uses CLI default)",
+    ),
+  maxReplayChars: z
+    .number()
+    .step(1)
+    .min(MIN_MAX_REPLAY_CHARS)
+    .max(MAX_MAX_REPLAY_CHARS)
+    .default(100_000)
+    .description(
+      "Maximum character budget for <conversation_history> fallback text replay (default 100000)",
+    ),
   boxes: z
     .array(RemoteBoxSchema)
     .default([])

@@ -30,6 +30,10 @@ export interface ProcessSpec {
   /** Digest of the SSH target, CLI command, and credentials, so a settings change never reuses an old process. */
   endpoint?: string;
   sessionId: string | null;
+  /** Active remote Claude session UUID when it differs from the default deterministic UUID (e.g. post-compact reset). */
+  remoteSessionId?: string;
+  /** Optional `--autocompact` value (`"auto"` or token count) so changes trigger a clean respawn. */
+  autocompact?: string;
   systemHash?: string;
 }
 
@@ -177,7 +181,14 @@ export interface BuildCliArgsInput {
   model: string;
   effort?: string;
   permissionMode: string;
-  session?: { id: string; resuming: boolean };
+  session?: {
+    id: string;
+    resuming: boolean;
+    /** When set, fork from this existing remote Claude session UUID (`--resume <forkFrom> --fork-session --session-id <id>`). */
+    forkFrom?: string;
+  };
+  /** Optional `--autocompact` window size (`"auto"` or integer tokens >= 100000). */
+  autocompact?: string;
   route: BridgeRoute;
   mcpUrl?: string;
   owner?: DshRemoteOwner;
@@ -315,10 +326,22 @@ export function buildClaudeCliArgs(input: BuildCliArgsInput): Array<string> {
   }
 
   if (input.session) {
-    args.push(
-      input.session.resuming ? "--resume" : "--session-id",
-      toClaudeSessionUuid(input.session.id),
-    );
+    const targetUuid = toClaudeSessionUuid(input.session.id);
+    if (input.session.forkFrom) {
+      args.push(
+        "--resume",
+        toClaudeSessionUuid(input.session.forkFrom),
+        "--fork-session",
+        "--session-id",
+        targetUuid,
+      );
+    } else {
+      args.push(input.session.resuming ? "--resume" : "--session-id", targetUuid);
+    }
+  }
+
+  if (input.autocompact && input.autocompact.trim()) {
+    args.push("--autocompact", input.autocompact.trim());
   }
 
   const guidance = capForPlatform(

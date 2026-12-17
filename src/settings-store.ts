@@ -6,13 +6,18 @@ import path from "node:path";
 import {
   boxProviderId,
   isSshHost,
+  MAX_MAX_REPLAY_CHARS,
   MAX_TIMER_MS,
+  MIN_AUTOCOMPACT_TOKENS,
   MIN_IDLE_TIMEOUT_MS,
+  MIN_MAX_REPLAY_CHARS,
   MIN_PROCESS_IDLE_MS,
+  normalizeAutocompact,
 } from "./config.js";
 import type { PermissionModeSetting, PluginConfig, RemoteBoxConfig, RoutePreference } from "./config.js";
 import { getOptionalService } from "./dsh.js";
 import type { DshWebServer, PluginContext } from "./dsh.js";
+import { toClaudeSessionUuid } from "./process.js";
 import type { UsageSnapshot } from "./usage.js";
 
 export const SETTINGS_API_PREFIX = "/dsh-remote-claude/api";
@@ -63,6 +68,88 @@ export function loadStartedSessions(opts: SettingsStoreOptions = {}): Set<string
     return new Set(raw.filter((x): x is string => typeof x === "string" && x.length > 0));
   } catch {
     return new Set();
+  }
+}
+
+const SESSION_BINDINGS_VERSION = 1;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Dynamic binding from one `(host, dshSessionId)` pair to its active remote Claude Code session
+ * UUID and the last DSH `/compact` checkpoint already reflected in that remote session.
+ */
+export interface SessionBinding {
+  claudeUuid: string;
+  compactionId?: string;
+}
+
+export function sessionBindingsFilePath(opts: SettingsStoreOptions = {}): string {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const base = env.DSH_HOME && env.DSH_HOME.trim() ? env.DSH_HOME.trim() : path.join(home, ".dsh");
+  return path.join(base, "remote-claude", "session-bindings.json");
+}
+
+/**
+ * Load persisted dynamic session bindings across DSH restarts.
+ * Automatically migrates legacy `started-sessions.json` keys (`host\0sessionId`) that are not yet
+ * present in `session-bindings.json` using deterministic `toClaudeSessionUuid(sessionId)`.
+ */
+export function loadSessionBindings(opts: SettingsStoreOptions = {}): Map<string, SessionBinding> {
+  const map = new Map<string, SessionBinding>();
+
+  // Seed from legacy `started-sessions.json` first so newer bindings in `session-bindings.json` win.
+  for (const key of loadStartedSessions(opts)) {
+    const sep = key.indexOf("\0");
+    if (sep <= 0 || sep >= key.length - 1) continue;
+    const dshSessionId = key.slice(sep + 1);
+    map.set(key, { claudeUuid: toClaudeSessionUuid(dshSessionId) });
+  }
+
+  const file = sessionBindingsFilePath(opts);
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (isObject(raw) && raw.version === SESSION_BINDINGS_VERSION && isObject(raw.bindings)) {
+      for (const [key, val] of Object.entries(raw.bindings)) {
+        if (!key || !isObject(val)) continue;
+        if (typeof val.claudeUuid !== "string" || !UUID_RE.test(val.claudeUuid.trim())) continue;
+        const compactionId =
+          typeof val.compactionId === "string" && val.compactionId.trim()
+            ? val.compactionId.trim()
+            : undefined;
+        map.delete(key);
+        map.set(key, {
+          claudeUuid: val.claudeUuid.trim().toLowerCase(),
+          ...(compactionId ? { compactionId } : {}),
+        });
+      }
+    }
+  } catch {
+    // Missing or unreadable file: legacy seed or empty map is fine.
+  }
+
+  return map;
+}
+
+/** Best-effort atomic persist of dynamic session bindings across DSH restarts. */
+export function saveSessionBindings(
+  bindings: ReadonlyMap<string, SessionBinding>,
+  opts: SettingsStoreOptions = {},
+): void {
+  try {
+    const file = sessionBindingsFilePath(opts);
+    const entries = [...bindings.entries()];
+    const trimmed =
+      entries.length > MAX_PERSISTED_STARTED_SESSIONS
+        ? entries.slice(entries.length - MAX_PERSISTED_STARTED_SESSIONS)
+        : entries;
+    const out: Record<string, SessionBinding> = {};
+    for (const [k, v] of trimmed) {
+      out[k] = v;
+    }
+    writeFileAtomic(file, JSON.stringify({ version: SESSION_BINDINGS_VERSION, bindings: out }));
+  } catch {
+    // Non-fatal: in-memory tracking still works for the live process.
   }
 }
 
@@ -313,6 +400,28 @@ export function applySettingsPatch(
       return { ok: false, error: "debug must be a boolean" };
     }
     next.debug = patch.debug;
+  }
+
+  if (patch.autocompact !== undefined) {
+    const normalized = normalizeAutocompact(patch.autocompact);
+    if (normalized === undefined) {
+      return {
+        ok: false,
+        error: `autocompact must be empty, 'auto', or an integer >= ${MIN_AUTOCOMPACT_TOKENS}`,
+      };
+    }
+    next.autocompact = normalized;
+  }
+
+  if (patch.maxReplayChars !== undefined) {
+    const n = Number(patch.maxReplayChars);
+    if (!Number.isInteger(n) || n < MIN_MAX_REPLAY_CHARS || n > MAX_MAX_REPLAY_CHARS) {
+      return {
+        ok: false,
+        error: `maxReplayChars must be an integer between ${MIN_MAX_REPLAY_CHARS} and ${MAX_MAX_REPLAY_CHARS}`,
+      };
+    }
+    next.maxReplayChars = n;
   }
 
   if (patch.boxes !== undefined) {

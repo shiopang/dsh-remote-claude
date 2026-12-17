@@ -2,6 +2,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { SettingsStoreOptions } from "./settings-store.js";
+import { parseCompactBoundaryFrame } from "./translator.js";
+import type { CompactBoundaryInfo } from "./translator.js";
 
 /**
  * Passive Claude subscription quota tracking.
@@ -49,6 +51,10 @@ export interface UsageCredits {
   note?: string;
 }
 
+export interface LastCompactInfo extends CompactBoundaryInfo {
+  at: number;
+}
+
 export interface UsageSnapshot {
   ok: boolean;
   providerId: string;
@@ -65,6 +71,8 @@ export interface UsageSnapshot {
   error?: string;
   /** Always `false`: passive tracking never has a request in flight. Kept for UI compatibility. */
   refreshing?: boolean;
+  /** Last observed remote Claude Code `compact_boundary` event for this box, if any. */
+  lastCompact?: LastCompactInfo;
 }
 
 export interface UsageBoxTarget {
@@ -182,6 +190,7 @@ interface BoxUsageState {
   status?: string;
   isUsingOverage?: boolean;
   overageStatus?: string;
+  lastCompact?: LastCompactInfo;
 }
 
 export function usageCacheFilePath(opts: SettingsStoreOptions = {}): string {
@@ -207,12 +216,22 @@ function loadDiskCache(opts: SettingsStoreOptions): Map<string, BoxUsageState> {
         (w): w is UsageWindow =>
           isRec(w) && typeof w.id === "string" && typeof w.usedPercent === "number",
       );
+      const lastCompact =
+        isRec(val.lastCompact) && typeof val.lastCompact.at === "number"
+          ? {
+              at: val.lastCompact.at,
+              ...(typeof val.lastCompact.trigger === "string" ? { trigger: val.lastCompact.trigger } : {}),
+              ...(typeof val.lastCompact.preTokens === "number" ? { preTokens: val.lastCompact.preTokens } : {}),
+              ...(typeof val.lastCompact.postTokens === "number" ? { postTokens: val.lastCompact.postTokens } : {}),
+            }
+          : undefined;
       map.set(providerId, {
         observedAt: val.observedAt,
         windows,
         ...(typeof val.status === "string" ? { status: val.status } : {}),
         ...(typeof val.isUsingOverage === "boolean" ? { isUsingOverage: val.isUsingOverage } : {}),
         ...(typeof val.overageStatus === "string" ? { overageStatus: val.overageStatus } : {}),
+        ...(lastCompact ? { lastCompact } : {}),
       });
     }
   } catch {
@@ -271,14 +290,40 @@ export class UsageTracker {
     this.states = this.storeOpts ? loadDiskCache(this.storeOpts) : new Map();
   }
 
-  /** Feed one wire frame; ignores anything that is not a `rate_limit_event`. Returns true when recorded. */
+  /** Feed one wire frame; tracks `rate_limit_event` and `compact_boundary`. Returns true when recorded. */
   observeFrame(providerId: string, frame: unknown): boolean {
     const obs = parseRateLimitEvent(frame);
-    if (!obs) {
-      return false;
+    if (obs) {
+      this.record(providerId, obs);
+      return true;
     }
-    this.record(providerId, obs);
-    return true;
+    const compact = parseCompactBoundaryFrame(frame);
+    if (compact) {
+      this.recordCompact(providerId, compact);
+      return true;
+    }
+    return false;
+  }
+
+  /** Record a remote Claude Code `compact_boundary` event without fabricating quota data. */
+  recordCompact(providerId: string, info: CompactBoundaryInfo): void {
+    const prev = this.states.get(providerId);
+    const lastCompact: LastCompactInfo = {
+      at: this.now(),
+      ...info,
+    };
+    this.states.set(providerId, {
+      observedAt: prev?.observedAt ?? 0,
+      windows: prev?.windows ?? [],
+      ...(prev?.status ? { status: prev.status } : {}),
+      ...(prev?.isUsingOverage !== undefined ? { isUsingOverage: prev.isUsingOverage } : {}),
+      ...(prev?.overageStatus ? { overageStatus: prev.overageStatus } : {}),
+      lastCompact,
+    });
+    if (this.storeOpts) {
+      saveDiskCache(this.states, this.storeOpts);
+    }
+    this.onChange?.(providerId);
   }
 
   /** Merge one observation into the box state. */
@@ -315,6 +360,7 @@ export class UsageTracker {
         : prev?.overageStatus
           ? { overageStatus: prev.overageStatus }
           : {}),
+      ...(prev?.lastCompact ? { lastCompact: prev.lastCompact } : {}),
     });
 
     if (this.storeOpts) {
@@ -343,8 +389,14 @@ export class UsageTracker {
       host: target.host,
       refreshing: false,
     };
-    if (!st) {
-      return { ...base, ok: false, fetchedAt: 0, windows: [] };
+    if (!st || st.observedAt <= 0) {
+      return {
+        ...base,
+        ok: false,
+        fetchedAt: 0,
+        windows: [],
+        ...(st?.lastCompact ? { lastCompact: st.lastCompact } : {}),
+      };
     }
 
     const now = this.now();
@@ -373,6 +425,7 @@ export class UsageTracker {
           }
         : {}),
       stale: now - st.observedAt > this.staleAfterMs,
+      ...(st.lastCompact ? { lastCompact: st.lastCompact } : {}),
     };
   }
 }

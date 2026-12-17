@@ -2,19 +2,27 @@ import { randomUUID } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
 import { LlmAdapter, LlmError } from "@deepseek-ai/dsh-llm";
 import type {
-  ContentBlock,
   GenerateOptions,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
   PreparedAdapterCall,
   ReasoningEffortId,
-  RequestMessage,
   StreamChunk,
-  ToolResultMessage,
 } from "@deepseek-ai/dsh-llm";
-import { boxProviderId, Config, isSshHost } from "./config.js";
+import { boxProviderId, Config, isSshHost, normalizeAutocompact } from "./config.js";
 import type { PluginConfig, RemoteBoxConfig } from "./config.js";
+import {
+  blocksToText,
+  buildTurnPrompt,
+  extractLatestUserPrompt,
+  extractTrailingToolResults,
+  findLastOwnReplay,
+  findLatestCompactionCheckpoint,
+  foreignHistoryStart,
+  makeReplayEnvelope,
+  REPLAY_WARN_CHARS,
+} from "./history.js";
 import {
   isUnderDshRemoteMirrorRoot,
   mapRemoteCwd,
@@ -48,6 +56,7 @@ import {
   hashSystemPrompt,
   RemoteClaudeProcess,
   specKey,
+  toClaudeSessionUuid,
 } from "./process.js";
 import type { ProcessSpec, RelayEvent, SpawnFn } from "./process.js";
 import { resolveBridgeRoute, RouteError } from "./route.js";
@@ -55,20 +64,23 @@ import type { BridgeRoute, RouteDecision, WorkspaceLocation } from "./route.js";
 import {
   applySettingsPatch,
   loadEffectiveConfig,
-  loadStartedSessions,
+  loadSessionBindings,
   normalizeRoutePreference,
   registerSettingsRoutes,
   saveEffectiveConfig,
-  saveStartedSessions,
+  saveSessionBindings,
 } from "./settings-store.js";
-import type { BoxStatusSnapshot, SettingsStoreOptions } from "./settings-store.js";
+import type { BoxStatusSnapshot, SessionBinding, SettingsStoreOptions } from "./settings-store.js";
 import {
   emitRelayToolCall,
   explainAuthFailure,
+  isForkUnsupportedResult,
+  isForkUnsupportedText,
   isSessionAlreadyInUseResult,
   isSessionAlreadyInUseText,
   isStaleResumeResult,
   isStaleResumeText,
+  parseCompactBoundaryFrame,
   StreamTranslator,
 } from "./translator.js";
 import { HostStartupGate, isAuthenticatedFrame } from "./startup-gate.js";
@@ -89,195 +101,7 @@ const ABORT_DRAIN_TIMEOUT_MS = 2_500;
  * every other session on the same host.
  */
 const STARTUP_GATE_TIMEOUT_MS = 20_000;
-
-/** Extract plain text from DSH message content blocks. */
-function blocksToText(content: ReadonlyArray<ContentBlock>): string {
-  const parts: Array<string> = [];
-  for (const block of content) {
-    if (block.type === "text") {
-      parts.push(block.text);
-    } else if (block.type === "file") {
-      parts.push(`[File: ${block.attachment.name}]`);
-    } else if (block.type === "image") {
-      parts.push(`[Image: ${block.attachment.attachmentId}]`);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-/** Extract the latest user turn prompt text from DSH `GenerateOptions.messages`. */
-function extractLatestUserPrompt(messages: ReadonlyArray<RequestMessage>): string {
-  // Collect contiguous trailing user messages (since the last assistant/tool message).
-  const collected: Array<string> = [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.role === "assistant" || m.role === "tool") {
-      break;
-    }
-    if (m.role === "user") {
-      const text = blocksToText(m.content);
-      if (text) {
-        collected.unshift(text);
-      }
-    }
-  }
-  return collected.join("\n\n");
-}
-
-/**
- * Format the tool results recorded since the last assistant message as plain text, for recovery after
- * process exit or DSH restart. DSH may place user-role messages after them, so those are skipped.
- */
-function formatTrailingToolResults(messages: ReadonlyArray<RequestMessage>): string {
-  const collected: Array<string> = [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.role === "assistant") {
-      break;
-    }
-    if (m.role !== "tool") {
-      continue;
-    }
-    const text = blocksToText(m.content) || "(empty tool output)";
-    const status = m.isError ? " (error)" : "";
-    collected.unshift(`[Tool result ${String(m.toolCallId)}${status}]\n${text}`);
-  }
-  return collected.join("\n\n");
-}
-
-/**
- * Find where turns produced by OTHER providers begin, or `undefined` when this provider answered last.
- * The remote transcript contains only this provider's turns, so everything after its last answer must
- * be sent along. Assistant messages without a recorded provider count as this provider's own.
- */
-function foreignHistoryStart(
-  messages: ReadonlyArray<RequestMessage>,
-  providerId: string,
-): number | undefined {
-  let sawForeign = false;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role !== "assistant") continue;
-    const provider = (m.source as { provider?: unknown } | undefined)?.provider;
-    if (typeof provider !== "string" || provider === providerId) {
-      return sawForeign ? i + 1 : undefined;
-    }
-    sawForeign = true;
-  }
-  return sawForeign ? 0 : undefined;
-}
-
-/**
- * Build the prompt for one Claude turn.
- *
- * `historyStart` is the first message the remote transcript does not contain: `0` for a fresh or
- * one-shot process, the start of another provider's turns after switching models, or `undefined` when
- * the transcript is complete. Earlier turns and trailing tool results are then sent as text.
- *
- * `recoverToolResults` is for a newly spawned `--resume` process: its transcript stops at the tool call,
- * so results DSH already recorded are sent together with the newer user message.
- */
-function buildTurnPrompt(
-  messages: ReadonlyArray<RequestMessage>,
-  historyStart: number | undefined,
-  recoverToolResults = false,
-): string {
-  const includeHistory = historyStart !== undefined;
-  const latestUser = extractLatestUserPrompt(messages);
-  const trailingTools =
-    latestUser && (includeHistory || !recoverToolResults) ? "" : formatTrailingToolResults(messages);
-  const latest = [trailingTools, latestUser].filter(Boolean).join("\n\n");
-
-  if (historyStart === undefined) {
-    return latest;
-  }
-
-  let tailStart = messages.length;
-  if (latestUser) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (!m) continue;
-      if (m.role === "assistant" || m.role === "tool") {
-        break;
-      }
-      tailStart = i;
-    }
-  } else if (trailingTools) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (!m) continue;
-      if (m.role === "assistant") {
-        break;
-      }
-      if (m.role === "tool") {
-        tailStart = i;
-      }
-    }
-  }
-
-  if (tailStart <= historyStart) {
-    return latest;
-  }
-
-  const historyLines: Array<string> = [];
-  for (let i = historyStart; i < tailStart; i++) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.role === "user") {
-      const text = blocksToText(m.content);
-      if (text) {
-        historyLines.push(`[Previous user message]\n${text}`);
-      }
-    } else if (m.role === "assistant") {
-      const text = blocksToText(m.content);
-      if (text) {
-        historyLines.push(`[Previous assistant reply]\n${text}`);
-      }
-    } else if (m.role === "tool") {
-      const text = blocksToText(m.content);
-      if (text) {
-        const status = m.isError ? " (error)" : "";
-        historyLines.push(`[Previous tool result ${String(m.toolCallId)}${status}]\n${text}`);
-      }
-    }
-  }
-
-  if (historyLines.length === 0) {
-    return latest;
-  }
-
-  return [
-    "<conversation_history>",
-    historyLines.join("\n\n"),
-    "</conversation_history>",
-    latest,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-/**
- * Index the tool results recorded since the last assistant message by `toolCallId`. DSH appends
- * steering, agent messages, and runtime reminders as user-role messages AFTER the results of a step,
- * so the results are not necessarily the last messages. Call ids are unique per relay.
- */
-function extractTrailingToolResults(
-  messages: ReadonlyArray<RequestMessage>,
-): Map<string, ToolResultMessage> {
-  const out = new Map<string, ToolResultMessage>();
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.role === "tool") {
-      out.set(String(m.toolCallId), m);
-    } else if (m.role === "assistant") {
-      break;
-    }
-  }
-  return out;
-}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** Map DSH session sandbox mode to Claude Code `--permission-mode` (fail-closed to `plan`). */
 export function resolvePermissionMode(
@@ -312,9 +136,11 @@ export interface RemoteClaudeAdapterDeps {
   modelProbeFirstWaitMs?: number;
   abortDrainTimeoutMs?: number;
   /**
-   * Shared started-session registry. Pass ONE Set to every box adapter so they do not each load a
-   * private copy and then overwrite each other's entries in the same persisted file.
+   * Shared dynamic session-binding registry (`${host}\0${dshSessionId}` -> `{ claudeUuid, compactionId }`).
+   * Pass ONE Map to every box adapter so they do not overwrite each other's persisted file.
    */
+  sessionBindings?: Map<string, SessionBinding>;
+  /** Legacy started-session registry (retained for backward compatibility with callers/tests). */
   startedSessions?: Set<string>;
   startedSessionsOpts?: SettingsStoreOptions;
   onSessionRoute?: (sessionId: string, route: BridgeRoute, mode: string) => void;
@@ -358,7 +184,8 @@ export class RemoteClaudeAdapter extends LlmAdapter {
    * compaction, model probe) do not attempt the same OAuth refresh. Unused with an `oauthToken`.
    */
   private readonly startupGate = new HostStartupGate();
-  private readonly startedSessions: Set<string>;
+  private readonly sessionBindings: Map<string, SessionBinding>;
+  private readonly legacyStartedSessions?: Set<string>;
   private readonly sessionModes = new Map<string, string>();
   private readonly sessionRoutes = new Map<string, BridgeRoute>();
   private probeAbort = new AbortController();
@@ -384,9 +211,21 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     this.modelProbeFirstWaitMs = deps.modelProbeFirstWaitMs ?? MODEL_PROBE_FIRST_WAIT_MS;
     this.abortDrainTimeoutMs = deps.abortDrainTimeoutMs ?? ABORT_DRAIN_TIMEOUT_MS;
     this.startedSessionsOpts = deps.startedSessionsOpts;
-    this.startedSessions =
-      deps.startedSessions ??
-      (deps.startedSessionsOpts ? loadStartedSessions(deps.startedSessionsOpts) : new Set<string>());
+    this.legacyStartedSessions = deps.startedSessions;
+    this.sessionBindings =
+      deps.sessionBindings ??
+      (deps.startedSessionsOpts
+        ? loadSessionBindings(deps.startedSessionsOpts)
+        : new Map<string, SessionBinding>());
+    if (deps.startedSessions) {
+      for (const key of deps.startedSessions) {
+        if (this.sessionBindings.has(key)) continue;
+        const sep = key.indexOf("\0");
+        if (sep > 0 && sep < key.length - 1) {
+          this.sessionBindings.set(key, { claudeUuid: toClaudeSessionUuid(key.slice(sep + 1)) });
+        }
+      }
+    }
     this.onSessionRoute = deps.onSessionRoute;
     this.onSessionEnd = deps.onSessionEnd;
     this.onWireFrame = deps.onWireFrame;
@@ -428,28 +267,38 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     return release;
   }
 
-  private hasSessionStarted(dshSessionId: string): boolean {
-    return this.startedSessions.has(this.startedKey(dshSessionId));
+  private getSessionBinding(dshSessionId: string): SessionBinding | undefined {
+    return this.sessionBindings.get(this.startedKey(dshSessionId));
   }
 
-  private markSessionStarted(dshSessionId: string): void {
+  private setSessionBinding(dshSessionId: string, binding: SessionBinding): void {
     const key = this.startedKey(dshSessionId);
-    if (this.startedSessions.has(key)) {
+    const normalized: SessionBinding = {
+      claudeUuid: toClaudeSessionUuid(binding.claudeUuid),
+      ...(binding.compactionId ? { compactionId: binding.compactionId } : {}),
+    };
+    const prev = this.sessionBindings.get(key);
+    if (prev && prev.claudeUuid === normalized.claudeUuid && prev.compactionId === normalized.compactionId) {
       return;
     }
-    this.startedSessions.add(key);
+    // Refresh insertion order so LRU trimming keeps active sessions.
+    this.sessionBindings.delete(key);
+    this.sessionBindings.set(key, normalized);
+    this.legacyStartedSessions?.add(key);
     if (this.startedSessionsOpts) {
-      saveStartedSessions(this.startedSessions, this.startedSessionsOpts);
+      saveSessionBindings(this.sessionBindings, this.startedSessionsOpts);
     }
   }
 
-  private unmarkSessionStarted(dshSessionId: string): void {
+  private clearSessionBinding(dshSessionId: string): void {
     const key = this.startedKey(dshSessionId);
-    if (!this.startedSessions.delete(key)) {
+    const deleted = this.sessionBindings.delete(key);
+    this.legacyStartedSessions?.delete(key);
+    if (!deleted) {
       return;
     }
     if (this.startedSessionsOpts) {
-      saveStartedSessions(this.startedSessions, this.startedSessionsOpts);
+      saveSessionBindings(this.sessionBindings, this.startedSessionsOpts);
     }
   }
 
@@ -969,6 +818,10 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       }
     }
 
+    const normalizedAutocompact = !purpose
+      ? normalizeAutocompact(this.config.autocompact ?? "") || undefined
+      : undefined;
+
     const spec: ProcessSpec = {
       cwd,
       model: options.model,
@@ -978,6 +831,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       remoteCwd: decision.remoteCwd,
       endpoint: this.endpoint,
       sessionId: isPersistent ? dshSessionId : null,
+      ...(normalizedAutocompact ? { autocompact: normalizedAutocompact } : {}),
       ...(purpose ? {} : { systemHash: hashSystemPrompt(options.system) }),
     };
 
@@ -991,6 +845,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       spec,
       forceFresh: false,
       forceResume: false,
+      allowFork: true,
       tunnelAttempt: 0,
     });
   }
@@ -1005,6 +860,8 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     spec: ProcessSpec;
     forceFresh: boolean;
     forceResume: boolean;
+    allowFork: boolean;
+    overrideClaudeUuid?: string;
     tunnelAttempt: number;
   }): AsyncGenerator<StreamChunk> {
     const {
@@ -1017,12 +874,95 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       spec,
       forceFresh,
       forceResume,
+      allowFork,
+      overrideClaudeUuid,
       tunnelAttempt,
     } = params;
-    const key = specKey(spec);
+
+    const defaultUuid = toClaudeSessionUuid(dshSessionId);
+    const latestCheckpoint = isPersistent
+      ? findLatestCompactionCheckpoint(options.messages)
+      : undefined;
+    const postCheckpointFloor = latestCheckpoint ? latestCheckpoint.index + 1 : 0;
+    const lastOwnReplay = isPersistent
+      ? findLastOwnReplay(options.messages, this.providerId, this.box.host, postCheckpointFloor)
+      : undefined;
+    const existingBinding = isPersistent ? this.getSessionBinding(dshSessionId) : undefined;
+    const effectiveCompactionId = latestCheckpoint?.compactionId;
+
+    // Detect DSH `/compact`: if a newer compaction checkpoint appeared since our bound remote
+    // Claude session was created, retire the old remote session and start a fresh one from the
+    // checkpoint summary (zero extra compaction spend, both sides aligned).
+    let compactionReset = false;
+    if (
+      isPersistent &&
+      latestCheckpoint &&
+      existingBinding &&
+      existingBinding.compactionId !== latestCheckpoint.compactionId
+    ) {
+      if (lastOwnReplay?.claudeSessionId === existingBinding.claudeUuid) {
+        // Replay metadata proves this exact bound remote session already answered after the checkpoint.
+        this.setSessionBinding(dshSessionId, {
+          claudeUuid: existingBinding.claudeUuid,
+          compactionId: latestCheckpoint.compactionId,
+        });
+      } else {
+        compactionReset = true;
+      }
+    }
+
+    let targetClaudeUuid: string;
+    let targetResuming = false;
+    let forkFromUuid: string | undefined;
+    let forkReplayIndex: number | undefined;
+
+    if (!isPersistent) {
+      targetClaudeUuid = defaultUuid;
+    } else if (compactionReset) {
+      targetClaudeUuid = overrideClaudeUuid ?? randomUUID();
+      targetResuming = false;
+    } else if (forceFresh) {
+      targetClaudeUuid = overrideClaudeUuid ?? existingBinding?.claudeUuid ?? defaultUuid;
+      targetResuming = false;
+    } else if (forceResume) {
+      targetClaudeUuid = overrideClaudeUuid ?? existingBinding?.claudeUuid ?? defaultUuid;
+      targetResuming = true;
+    } else if (existingBinding) {
+      targetClaudeUuid = existingBinding.claudeUuid;
+      targetResuming = true;
+    } else if (allowFork && lastOwnReplay) {
+      if (lastOwnReplay.claudeSessionId === defaultUuid) {
+        // Same session whose local bindings file was missing: resume directly.
+        targetClaudeUuid = defaultUuid;
+        targetResuming = true;
+      } else {
+        // Forked/seeded session inheriting a parent session's remote Claude transcript.
+        targetClaudeUuid = overrideClaudeUuid ?? defaultUuid;
+        forkFromUuid = lastOwnReplay.claudeSessionId;
+        forkReplayIndex = lastOwnReplay.index;
+        targetResuming = false;
+      }
+    } else {
+      targetClaudeUuid = overrideClaudeUuid ?? defaultUuid;
+      targetResuming = false;
+    }
+
+    const effectiveSpec: ProcessSpec =
+      isPersistent && targetClaudeUuid !== defaultUuid
+        ? { ...spec, remoteSessionId: targetClaudeUuid }
+        : spec;
+    const key = specKey(effectiveSpec);
+
     let proc = this.processes.get(procKey);
     let spawnedFreshProcess = false;
     let spawnedResumedProcess = false;
+    let spawnedForkedProcess = false;
+
+    if (compactionReset && proc) {
+      this.processes.delete(procKey);
+      proc.kill();
+      proc = undefined;
+    }
 
     const lastIsTool = options.messages.at(-1)?.role === "tool";
     // Resume a parked MCP relay when DSH is returning its tool results, even if user-role messages
@@ -1057,8 +997,19 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         if (isPersistent) {
           this.evictIfNeeded(procKey);
         }
-        const resuming =
-          isPersistent && !forceFresh && (forceResume || this.hasSessionStarted(dshSessionId));
+        const resuming = isPersistent && targetResuming;
+
+        if (compactionReset && latestCheckpoint) {
+          this.log(
+            "info",
+            `DSH compaction ${latestCheckpoint.compactionId.slice(0, 8)} detected; starting fresh remote Claude session ${targetClaudeUuid.slice(0, 8)}`,
+          );
+        } else if (forkFromUuid) {
+          this.log(
+            "info",
+            `forked DSH session detected; cloning remote Claude session ${forkFromUuid.slice(0, 8)} -> ${targetClaudeUuid.slice(0, 8)} via --fork-session`,
+          );
+        }
 
         const host = this.box.host;
         // Serialize remote CLI startup per host so that only one process refreshes the saved login.
@@ -1092,10 +1043,17 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           const interjectionId = randomUUID();
           const cliArgs = buildClaudeCliArgs({
             interjectionId,
-            model: spec.model,
-            effort: spec.effort,
-            permissionMode: spec.mode,
-            session: isPersistent ? { id: dshSessionId, resuming } : undefined,
+            model: effectiveSpec.model,
+            effort: effectiveSpec.effort,
+            permissionMode: effectiveSpec.mode,
+            session: isPersistent
+              ? {
+                  id: targetClaudeUuid,
+                  resuming,
+                  ...(forkFromUuid ? { forkFrom: forkFromUuid } : {}),
+                }
+              : undefined,
+            autocompact: effectiveSpec.autocompact,
             route: decision.route,
             mcpUrl,
             owner: decision.owner,
@@ -1114,7 +1072,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           spawned = new RemoteClaudeProcess({
             host,
             command: this.remoteCommand,
-            spec,
+            spec: effectiveSpec,
             cliArgs,
             oauthToken: this.box.oauthToken || undefined,
             mcpKey: issuedToken,
@@ -1139,6 +1097,17 @@ export class RemoteClaudeAdapter extends LlmAdapter {
               if (isAuthenticatedFrame(frame)) {
                 releaseStartup();
               }
+              const compactInfo = parseCompactBoundaryFrame(frame);
+              if (compactInfo && isPersistent) {
+                const span =
+                  compactInfo.preTokens !== undefined && compactInfo.postTokens !== undefined
+                    ? ` (${compactInfo.preTokens} -> ${compactInfo.postTokens} tokens)`
+                    : "";
+                this.log(
+                  "info",
+                  `remote Claude ${compactInfo.trigger ?? "auto"}-compacted session ${dshSessionId}${span}; continuing or forking on this host inherits it; run /compact in DSH before switching to another model`,
+                );
+              }
               this.onWireFrame?.(frame);
             },
             log: (lvl, msg) => this.log(lvl, msg),
@@ -1150,8 +1119,9 @@ export class RemoteClaudeAdapter extends LlmAdapter {
 
         const allocatedPort = forward?.remotePort;
         spawned.resuming = resuming;
-        spawnedFreshProcess = !resuming;
+        spawnedFreshProcess = !resuming && !forkFromUuid;
         spawnedResumedProcess = resuming;
+        spawnedForkedProcess = Boolean(forkFromUuid);
         proc = spawned;
         this.processes.set(procKey, proc);
 
@@ -1165,6 +1135,20 @@ export class RemoteClaudeAdapter extends LlmAdapter {
     const activeProc = proc!;
     activeProc.busy = true;
     activeProc.lastUsed = Date.now();
+
+    let observedSessionUuid = targetClaudeUuid;
+    const recordObservedSession = (frameSessionId: unknown): void => {
+      if (!isPersistent) {
+        return;
+      }
+      if (typeof frameSessionId === "string" && UUID_RE.test(frameSessionId.trim())) {
+        observedSessionUuid = frameSessionId.trim().toLowerCase();
+      }
+      this.setSessionBinding(dshSessionId, {
+        claudeUuid: observedSessionUuid,
+        ...(effectiveCompactionId ? { compactionId: effectiveCompactionId } : {}),
+      });
+    };
 
     const onAbort = () => {
       if (!isPersistent) {
@@ -1180,6 +1164,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       | "finished"
       | "relayed"
       | "retry_stale"
+      | "retry_fork_fallback"
       | "retry_resume"
       | "retry_tunnel"
       | "aborted"
@@ -1203,12 +1188,36 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           call.resolve({ text, isError: Boolean(msg?.isError) });
         }
       } else {
-        const prompt = buildTurnPrompt(
-          options.messages,
-          spawnedFreshProcess ? 0 : foreignHistoryStart(options.messages, this.providerId),
-          spawnedResumedProcess,
-        );
-        activeProc.writeLine(buildUserTurnLine(prompt));
+        let historyStart: number | undefined;
+        if (spawnedForkedProcess) {
+          // Everything up to `forkReplayIndex` is already inside the forked remote transcript.
+          historyStart = (forkReplayIndex ?? -1) + 1;
+        } else if (spawnedFreshProcess) {
+          // Start at the latest DSH compaction checkpoint if present, otherwise from 0.
+          historyStart = latestCheckpoint ? latestCheckpoint.index : 0;
+        } else {
+          historyStart = foreignHistoryStart(options.messages, this.providerId, postCheckpointFloor);
+        }
+
+        const built = buildTurnPrompt(options.messages, historyStart, {
+          recoverToolResults: spawnedResumedProcess || spawnedForkedProcess,
+          maxReplayChars: this.config.maxReplayChars,
+        });
+        if (
+          built.stats.omittedMessages > 0 ||
+          built.stats.truncatedToolResults > 0 ||
+          built.stats.historyChars >= REPLAY_WARN_CHARS
+        ) {
+          this.log(
+            "warn",
+            `replayed ${built.stats.replayedMessages} history message(s) (${built.stats.historyChars} chars` +
+              `${built.stats.truncatedToolResults > 0 ? `, ${built.stats.truncatedToolResults} tool output(s) trimmed` : ""}` +
+              `${built.stats.omittedMessages > 0 ? `, ${built.stats.omittedMessages} older message(s) omitted` : ""}` +
+              `) for session ${dshSessionId}; run /compact in DSH if you want a tighter summary`,
+          );
+        }
+
+        activeProc.writeLine(buildUserTurnLine(built.prompt));
         if (!isPersistent) {
           activeProc.endStdin();
         }
@@ -1284,9 +1293,10 @@ export class RemoteClaudeAdapter extends LlmAdapter {
             if (more.type === "wire") {
               if (
                 isPersistent &&
-                typeof (more.frame as Record<string, unknown>).session_id === "string"
+                typeof (more.frame as Record<string, unknown>).session_id === "string" &&
+                (more.frame as Record<string, unknown>).session_id
               ) {
-                this.markSessionStarted(dshSessionId);
+                recordObservedSession((more.frame as Record<string, unknown>).session_id);
               }
               yield* translator.push(more.frame);
               if (translator.finished) {
@@ -1334,6 +1344,14 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         }
 
         // Wire frame from Claude CLI
+        if (
+          spawnedForkedProcess &&
+          (isStaleResumeResult(ev.frame) || isForkUnsupportedResult(ev.frame))
+        ) {
+          outcome = "retry_fork_fallback";
+          break;
+        }
+
         if (isStaleResumeResult(ev.frame) && activeProc.resuming && !forceFresh) {
           outcome = "retry_stale";
           break;
@@ -1349,7 +1367,7 @@ export class RemoteClaudeAdapter extends LlmAdapter {
           typeof (ev.frame as Record<string, unknown>).session_id === "string" &&
           (ev.frame as Record<string, unknown>).session_id
         ) {
-          this.markSessionStarted(dshSessionId);
+          recordObservedSession((ev.frame as Record<string, unknown>).session_id);
         }
 
         yield* translator.push(ev.frame);
@@ -1360,10 +1378,15 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         }
       }
 
-      // Claude Code CLI often reports `--session-id` already-in-use or stale `--resume` on stderr
-      // and exits immediately with code 1 before emitting any JSON `result` frame on stdout.
+      // Claude Code CLI often reports `--session-id` already-in-use, stale `--resume`, or unsupported
+      // `--fork-session` on stderr and exits immediately with code 1 before emitting JSON on stdout.
       if (outcome === "ended" && !translator.sawOutput && activeProc.stderr) {
         if (
+          spawnedForkedProcess &&
+          (isStaleResumeText(activeProc.stderr) || isForkUnsupportedText(activeProc.stderr))
+        ) {
+          outcome = "retry_fork_fallback";
+        } else if (
           !activeProc.resuming &&
           !forceResume &&
           isSessionAlreadyInUseText(activeProc.stderr)
@@ -1401,26 +1424,50 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         }
       }
 
-      if (outcome === "retry_stale") {
-        this.unmarkSessionStarted(dshSessionId);
+      if (outcome === "retry_fork_fallback") {
+        this.log(
+          "warn",
+          `could not fork remote session ${(forkFromUuid ?? "").slice(0, 8)} on ${this.box.host}; falling back to bounded history replay`,
+        );
         this.processes.delete(procKey);
         activeProc.kill();
         yield* this.runTurn({
           ...params,
           forceFresh: true,
           forceResume: false,
+          allowFork: false,
+          overrideClaudeUuid: targetClaudeUuid,
+        });
+        return;
+      }
+
+      if (outcome === "retry_stale") {
+        this.clearSessionBinding(dshSessionId);
+        this.processes.delete(procKey);
+        activeProc.kill();
+        yield* this.runTurn({
+          ...params,
+          forceFresh: true,
+          forceResume: false,
+          allowFork: false,
+          overrideClaudeUuid: targetClaudeUuid,
         });
         return;
       }
 
       if (outcome === "retry_resume") {
-        this.markSessionStarted(dshSessionId);
+        this.setSessionBinding(dshSessionId, {
+          claudeUuid: targetClaudeUuid,
+          ...(effectiveCompactionId ? { compactionId: effectiveCompactionId } : {}),
+        });
         this.processes.delete(procKey);
         activeProc.kill();
         yield* this.runTurn({
           ...params,
           forceFresh: false,
           forceResume: true,
+          allowFork: false,
+          overrideClaudeUuid: targetClaudeUuid,
         });
         return;
       }
@@ -1439,7 +1486,12 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       // `result` frame so the next turn never reads stale frames out of `activeProc.queue`.
       // If the CLI does not finish within `abortDrainTimeoutMs`, kill it so the next turn resumes cleanly.
       if ((outcome === "aborted" || options.signal?.aborted) && isPersistent && activeProc.alive) {
-        const drained = await this.drainUntilResult(activeProc, dshSessionId);
+        const drained = await this.drainUntilResult(
+          activeProc,
+          dshSessionId,
+          observedSessionUuid,
+          effectiveCompactionId,
+        );
         if (!drained) {
           if (this.processes.get(procKey) === activeProc) {
             this.processes.delete(procKey);
@@ -1452,24 +1504,49 @@ export class RemoteClaudeAdapter extends LlmAdapter {
       yield* translator.takeUsage();
 
       if (outcome === "relayed") {
-        yield { type: "finish", reason: { kind: "tool-calls" } };
-      } else if (outcome === "finished") {
         if (isPersistent) {
-          this.markSessionStarted(dshSessionId);
+          recordObservedSession(translator.lastSessionId);
         }
-        const reason = translator.finishReason ?? { kind: "stop" };
         yield {
           type: "finish",
-          reason:
-            reason.kind === "error" && reason.failure.code === "AUTH"
-              ? {
-                  kind: "error",
-                  failure: {
-                    ...reason.failure,
-                    message: explainAuthFailure(reason.failure.message, this.box.host),
-                  },
-                }
-              : reason,
+          reason: { kind: "tool-calls" },
+          ...(isPersistent
+            ? {
+                replayState: makeReplayEnvelope(
+                  this.box.host,
+                  observedSessionUuid,
+                  effectiveCompactionId,
+                ),
+              }
+            : {}),
+        };
+      } else if (outcome === "finished") {
+        if (isPersistent) {
+          recordObservedSession(translator.lastSessionId);
+        }
+        const reason = translator.finishReason ?? { kind: "stop" };
+        const finalReason =
+          reason.kind === "error" && reason.failure.code === "AUTH"
+            ? {
+                kind: "error" as const,
+                failure: {
+                  ...reason.failure,
+                  message: explainAuthFailure(reason.failure.message, this.box.host),
+                },
+              }
+            : reason;
+        yield {
+          type: "finish",
+          reason: finalReason,
+          ...(isPersistent && finalReason.kind !== "error"
+            ? {
+                replayState: makeReplayEnvelope(
+                  this.box.host,
+                  observedSessionUuid,
+                  effectiveCompactionId,
+                ),
+              }
+            : {}),
         };
       } else if (outcome === "aborted" || options.signal?.aborted) {
         yield {
@@ -1546,7 +1623,12 @@ export class RemoteClaudeAdapter extends LlmAdapter {
   }
 
   /** Drain remaining frames of an interrupted turn until `result`, returning `true` when cleanly aligned. */
-  private async drainUntilResult(proc: RemoteClaudeProcess, dshSessionId: string): Promise<boolean> {
+  private async drainUntilResult(
+    proc: RemoteClaudeProcess,
+    dshSessionId: string,
+    fallbackUuid: string,
+    compactionId?: string,
+  ): Promise<boolean> {
     const deadline = Date.now() + this.abortDrainTimeoutMs;
     while (proc.alive) {
       const remaining = deadline - Date.now();
@@ -1562,11 +1644,12 @@ export class RemoteClaudeAdapter extends LlmAdapter {
         continue;
       }
       if (ev.type === "wire") {
-        if (
-          typeof (ev.frame as Record<string, unknown>).session_id === "string" &&
-          (ev.frame as Record<string, unknown>).session_id
-        ) {
-          this.markSessionStarted(dshSessionId);
+        const sid = (ev.frame as Record<string, unknown>).session_id;
+        if (typeof sid === "string" && sid) {
+          this.setSessionBinding(dshSessionId, {
+            claudeUuid: UUID_RE.test(sid.trim()) ? sid.trim().toLowerCase() : fallbackUuid,
+            ...(compactionId ? { compactionId } : {}),
+          });
         }
         if (ev.frame.type === "result") {
           return true;
@@ -1593,6 +1676,8 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
     processIdleMs: rawConfig?.processIdleMs ?? 1_800_000,
     maxProcesses: rawConfig?.maxProcesses ?? 2,
     debug: rawConfig?.debug ?? false,
+    autocompact: normalizeAutocompact(rawConfig?.autocompact ?? "") ?? "",
+    maxReplayChars: rawConfig?.maxReplayChars ?? 100_000,
     boxes: Array.isArray(rawConfig?.boxes) ? rawConfig.boxes : [],
   };
 
@@ -1619,8 +1704,8 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
   // Passive quota tracking: fed only by `rate_limit_event` frames Claude Code already emits during
   // normal turns. No credential reads, no extra Anthropic requests, no extra processes.
   const usageTracker = new UsageTracker({ storeOpts: {}, log });
-  // One started-session registry shared by all boxes (keys are `${host}\0${sessionId}`).
-  const startedSessions = loadStartedSessions({});
+  // One dynamic session-binding registry shared by all boxes (keys are `${host}\0${sessionId}`).
+  const sessionBindings = loadSessionBindings({});
 
   const bridge = new LoopbackMcpBridge({
     ctx,
@@ -1697,7 +1782,7 @@ export function apply(ctx: PluginContext, rawConfig: PluginConfig): void {
         providerId,
         bridge,
         tunnelPool,
-        startedSessions,
+        sessionBindings,
         startedSessionsOpts: {},
         onSessionRoute: (sid, route, mode) => {
           sessionOwner.set(sid, adapter);

@@ -244,7 +244,9 @@ describe("tool relay continuity", () => {
       assert.equal(procs[0]!.stdin.includes("STEER"), false, "must not create a second stdin turn");
 
       procs[0]!.emit(RESULT);
-      assert.deepEqual((await next).at(-1), { type: "finish", reason: { kind: "stop" } });
+      const fin = (await next).at(-1);
+      assert.equal(fin?.type, "finish");
+      assert.deepEqual(fin.reason, { kind: "stop" });
     }));
 
   it("leaves a plain tool result untouched", () =>

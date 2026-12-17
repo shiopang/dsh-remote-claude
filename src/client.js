@@ -66,6 +66,9 @@ window.__ModuleLoader__.load({
         maxProcLabel: "单机最大并发进程数",
         idleTimeoutLabel: "单轮无输出超时（秒）",
         processIdleLabel: "空闲进程回收时间（秒）",
+        autocompactLabel: "远端自动压缩阈值（--autocompact）",
+        autocompactDesc: "留空使用默认策略；填 auto 或 >=100000 的 token 数（如 150000 / 200k）可更早触发远端压缩。",
+        autocompactPh: "默认（留空 / auto / 150000）",
         debugLabel: "调试日志（脱敏）",
         boxesCardTitle: "SSH 远端主机（Boxes）",
         boxesDesc:
@@ -79,6 +82,8 @@ window.__ModuleLoader__.load({
         refreshQuota: "重新读取",
         refreshingQuota: "读取中…",
         quotaPassiveHint: "数据来自 Claude Code 对话时自带的限额信息，每轮对话后自动更新，不会额外请求 Anthropic。",
+        compactNotice: (span) =>
+          `远端 Claude 最近已自动压缩上下文${span}；同主机续聊或 fork 会自动继承，切到其他模型前建议先在 DSH 执行 /compact。`,
         quotaTitle: "Claude 额度",
         quota5h: "5 小时窗口",
         quota7d: "7 天总计",
@@ -137,6 +142,9 @@ window.__ModuleLoader__.load({
         maxProcLabel: "Max concurrent processes per box",
         idleTimeoutLabel: "Turn idle timeout (seconds)",
         processIdleLabel: "Idle process reap timeout (seconds)",
+        autocompactLabel: "Remote auto-compact (--autocompact)",
+        autocompactDesc: "Leave empty for CLI default; enter 'auto' or tokens >= 100000 (e.g. 150000 / 200k) to compact earlier.",
+        autocompactPh: "default (empty / auto / 150000)",
         debugLabel: "Debug logs (redacted)",
         boxesCardTitle: "SSH Remote Boxes",
         boxesDesc:
@@ -150,6 +158,8 @@ window.__ModuleLoader__.load({
         refreshQuota: "Reload",
         refreshingQuota: "Reloading…",
         quotaPassiveHint: "Taken from the rate-limit info Claude Code reports during conversations; updates after each turn with no extra Anthropic requests.",
+        compactNotice: (span) =>
+          `Remote Claude recently auto-compacted${span}; continuing or forking on this host inherits it. Run /compact in DSH before switching models.`,
         quotaTitle: "Claude Quota",
         quota5h: "5-hour window",
         quota7d: "Weekly total",
@@ -723,6 +733,27 @@ window.__ModuleLoader__.load({
                 ),
               ),
               renderUsageBars(usage, t, false),
+              usage && usage.lastCompact
+                ? h(
+                    "div",
+                    {
+                      style: {
+                        fontSize: "10.5px",
+                        lineHeight: 1.4,
+                        padding: "6px 8px",
+                        borderRadius: "6px",
+                        background: "var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.1))",
+                        color: "var(--dsw-alias-label-secondary)",
+                      },
+                    },
+                    t.compactNotice(
+                      typeof usage.lastCompact.preTokens === "number" &&
+                        typeof usage.lastCompact.postTokens === "number"
+                        ? ` (${Math.round(usage.lastCompact.preTokens / 1000)}k → ${Math.round(usage.lastCompact.postTokens / 1000)}k)`
+                        : "",
+                    ),
+                  )
+                : null,
               h(
                 "div",
                 { style: { fontSize: "10.5px", lineHeight: 1.4, color: "var(--dsw-alias-label-secondary)" } },
@@ -777,6 +808,7 @@ window.__ModuleLoader__.load({
         idleTimeoutMs: 1_800_000,
         processIdleMs: 1_800_000,
         maxProcesses: 2,
+        autocompact: "",
         debug: false,
       });
       const [boxes, setBoxes] = useState([]);
@@ -1239,6 +1271,23 @@ window.__ModuleLoader__.load({
               value: Math.round((config.processIdleMs || 1_800_000) / 1000),
               style: { ...S.input, width: "110px", minWidth: "110px" },
               onCommit: (secs) => setConfig((prev) => ({ ...prev, processIdleMs: secs * 1000 })),
+            }),
+          ),
+          h(
+            "div",
+            { style: S.row },
+            h(
+              "div",
+              { style: S.col },
+              h("span", { style: S.label }, t.autocompactLabel),
+              h("span", { style: S.desc }, t.autocompactDesc),
+            ),
+            h("input", {
+              type: "text",
+              placeholder: t.autocompactPh,
+              value: config.autocompact || "",
+              style: { ...S.input, width: "170px", minWidth: "150px" },
+              onChange: (e) => setConfig({ ...config, autocompact: e.target.value }),
             }),
           ),
           h(

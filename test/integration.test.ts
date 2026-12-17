@@ -308,7 +308,9 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       assert.deepEqual(JSON.parse(toolEnd.block.arguments), { path: "README.md" });
 
       const step1Finish = step1.at(-1);
-      assert.deepEqual(step1Finish, { type: "finish", reason: { kind: "tool-calls" } });
+      assert.equal(step1Finish?.type, "finish");
+      assert.deepEqual(step1Finish.reason, { kind: "tool-calls" });
+      assert.ok(step1Finish.replayState, "persistent relay step must emit replayState");
 
       // Step 2: DSH executes `read` locally and feeds ToolResultMessage back into stream()
       const toolResult = createToolResultMessage({
@@ -327,7 +329,10 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       assert.ok(textBlock && textBlock.type === "block-end" && textBlock.block.type === "text");
       assert.equal(textBlock.block.text, "Saw: HELLO_FROM_LOCAL_WINDOWS_DSH");
       assert.equal(step2.filter((c) => c.type === "usage").length, 1);
-      assert.deepEqual(step2.at(-1), { type: "finish", reason: { kind: "stop" } });
+      const step2Finish = step2.at(-1);
+      assert.equal(step2Finish?.type, "finish");
+      assert.deepEqual(step2Finish.reason, { kind: "stop" });
+      assert.ok(step2Finish.replayState, "persistent finish must emit replayState");
 
       // Turn 2 on the SAME session: must reuse the live process (NO respawn!)
       const turn2 = await collect(
@@ -433,7 +438,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       assert.equal(attempts, 2);
       assert.notEqual(triedPorts[0], triedPorts[1], "retry must pick a different remote port");
       assert.ok(seenScripts[1]?.includes(`127.0.0.1:${triedPorts[1]}`), "retry must rebuild --mcp-config URL");
-      assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(chunks.at(-1)?.type, "finish");
+      assert.deepEqual((chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
     } finally {
       adapter.dispose();
       await bridge.close();
@@ -534,7 +540,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
           messages: [{ role: "user", content: [{ type: "text", text: "pwd" }] }],
         }),
       );
-      assert.deepEqual(routeB.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(routeB.at(-1)?.type, "finish");
+      assert.deepEqual((routeB.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
       assert.equal(capturedArgs.length, 1);
       assert.equal(capturedArgs[0]?.includes("-R"), false, "Route B must NOT open -R tunnel");
       const remoteScript = capturedArgs[0]?.at(-1) ?? "";
@@ -715,7 +722,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       assert.deepEqual(titleChunks.at(-1), { type: "finish", reason: { kind: "stop" } });
 
       // 2. Main turn reached `tool-calls` relay pause cleanly!
-      assert.deepEqual(step1Chunks.at(-1), { type: "finish", reason: { kind: "tool-calls" } });
+      assert.equal(step1Chunks.at(-1)?.type, "finish");
+      assert.deepEqual((step1Chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "tool-calls" });
       assert.equal(adapter.routeForSession(String(dshSessionId)), "A");
 
       const toolEnd = step1Chunks.find(
@@ -763,7 +771,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
           ],
         }),
       );
-      assert.deepEqual(step2Chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(step2Chunks.at(-1)?.type, "finish");
+      assert.deepEqual((step2Chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
       assert.equal(seenScripts.length, 2, "only 1 persistent main process + 1 ephemeral title process");
     } finally {
       adapter.dispose();
@@ -954,7 +963,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
 
       // Also test late parallel call arriving while relay1 is parked (High-1):
       const step1Chunks = await step1Promise;
-      assert.deepEqual(step1Chunks.at(-1), { type: "finish", reason: { kind: "tool-calls" } });
+      assert.equal(step1Chunks.at(-1)?.type, "finish");
+      assert.deepEqual((step1Chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "tool-calls" });
 
       // Simulate a late parallel MCP call arriving AFTER Step 1 returned (proc.relays.size > 0)
       const acLate = new AbortController();
@@ -1008,7 +1018,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
       );
 
       const turn2Chunks = await nextUserPromise;
-      assert.deepEqual(turn2Chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(turn2Chunks.at(-1)?.type, "finish");
+      assert.deepEqual((turn2Chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
 
       // --- Scenario B: Abort mid-stream while CLI is silent -> must wake up immediately & align next turn ---
       const abortCtrl = new AbortController();
@@ -1065,7 +1076,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
         .map((c) => (c as { text: string }).text)
         .join("");
       assert.equal(textBlocks, "CLEAN_NEXT_ANSWER", "next turn must not receive stale frames from aborted turn");
-      assert.deepEqual(cleanChunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(cleanChunks.at(-1)?.type, "finish");
+      assert.deepEqual((cleanChunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
     } finally {
       adapter.dispose();
       await bridge.close();
@@ -1187,7 +1199,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
         }),
       );
 
-      assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+      assert.equal(chunks.at(-1)?.type, "finish");
+      assert.deepEqual((chunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
       assert.equal(spawnedScripts.length, 2, "must auto-retry with --resume on already-in-use error");
       assert.ok(spawnedScripts[0]?.includes("--session-id"));
       assert.ok(spawnedScripts[1]?.includes("--resume"));
@@ -1219,7 +1232,8 @@ describe("End-to-end integration: SSH tunnel + MCP relay + reuse + retry + fail-
             messages: [{ role: "user", content: [{ type: "text", text: "After restart" }] }],
           }),
         );
-        assert.deepEqual(restartedChunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+        assert.equal(restartedChunks.at(-1)?.type, "finish");
+        assert.deepEqual((restartedChunks.at(-1) as Extract<StreamChunk, { type: "finish" }>).reason, { kind: "stop" });
         assert.ok(
           spawnedScripts[2]?.includes("--resume"),
           "new adapter after restart must use --resume from persisted started-sessions.json",
