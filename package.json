@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-claude",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "type": "module",
   "description": "Remote SSH Claude Code plugin for DeepSeek Harness (DSH): drives remote Claude Code over SSH with an ephemeral-token loopback MCP bridge (-R tunnel) and unified A/B/C/D workspace routing.",
   "author": "shiopang <shiopangwork@gmail.com>",
@@ -44,7 +44,7 @@
   ],
   "engines": {
     "node": ">=24.0.0",
-    "dsh": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0"
+    "dsh": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "dsh": {
     "client": {
@@ -67,8 +67,8 @@
   },
   "dependencies": {},
   "peerDependencies": {
-    "@deepseek-ai/dsh-brand": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/dsh-brand": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.3 <0.3.0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
     "@deepseek-ai/cordis": ">=4.0.2 <5.0.0 || >=4.2.0-alpha.1 <5.0.0",
     "@deepseek-ai/schemastery": "^3.18.0"
   },
